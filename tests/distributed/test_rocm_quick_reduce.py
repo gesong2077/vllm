@@ -60,6 +60,7 @@ def _make_quick_allreduce(
     qar.use_fp16_kernels = use_fp16_kernels
     qar.qr_quant_level = QuickReduceRegime[quant_level]
     qar.qr_max_size = qr_max_size
+    qar.qr_min_size = None
     return qar
 
 
@@ -71,6 +72,10 @@ def _quick_allreduce_worker(
     cast_bf16: bool,
 ):
     os.environ["VLLM_ROCM_QUICK_REDUCE_QUANTIZATION"] = quant_level
+    # This test intentionally exercises large QuickReduce buffers. Production
+    # RDNA4 auto-dispatch caps QuickReduce at 1 MiB so prefills use the faster
+    # CustomAllreduce backend.
+    os.environ["VLLM_ROCM_QUICK_REDUCE_MAX_SIZE_BYTES_MB"] = "64"
     os.environ["VLLM_ROCM_QUICK_REDUCE_CAST_BF16_TO_FP16"] = "1" if cast_bf16 else "0"
     _log(
         f"worker start: rank={rank} quant={quant_level} "
@@ -105,7 +110,12 @@ def _quick_allreduce_worker(
             assert qar.use_fp16_kernels
 
         out = qar.quick_all_reduce(inp)
-        assert torch.allclose(out, inp * WORLD_SIZE, atol=2.5, rtol=0.1)
+        torch.testing.assert_close(
+            out,
+            inp * WORLD_SIZE,
+            atol=2.5,
+            rtol=0.1,
+        )
         _log(
             f"worker complete: rank={rank} quant={quant_level} "
             f"dtype={dtype_name} num_elements={num_elements} "
@@ -364,6 +374,9 @@ def _run_generation(
     with monkeypatch.context() as m:
         m.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
         m.setenv("VLLM_ROCM_QUICK_REDUCE_QUANTIZATION", quant_mode)
+        # Force the large-tensor path because this is a QuickReduce numerical
+        # equivalence test rather than a production dispatch-policy test.
+        m.setenv("VLLM_ROCM_QUICK_REDUCE_MAX_SIZE_BYTES_MB", "64")
         model_path = _get_model_path()
         _log(
             f"starting generation: backend={backend} quant={quant_mode} "
@@ -575,6 +588,8 @@ def test_quick_reduce_max_size_default(monkeypatch):
     [
         ("gfx942", True),
         ("gfx950", True),
+        ("gfx1200", True),
+        ("gfx1201", True),
         ("gfx90a", False),
         ("", False),
     ],

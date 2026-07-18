@@ -22,6 +22,8 @@ NUM_TOKENS_HIDDEN_SIZES = [
     *[(1, i) for i in [64, *VEC_HIDDEN_SIZES, 2048, 5120]],
     *[(16, i) for i in [64, *VEC_HIDDEN_SIZES, 5120]],
     *[(128, i) for i in [64, *VEC_HIDDEN_SIZES]],
+    # First throughput-kernel size; 129 groups also exercises its tail block.
+    (129, 128),
     *[(512, i) for i in [64, 5120]],
 ]
 SCALE_UBS = [False]

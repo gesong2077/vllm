@@ -17,7 +17,10 @@ from torch.utils import _pytree as pytree
 
 import vllm.envs as envs
 from vllm.compilation.codegen import compile_execution_fn
-from vllm.compilation.compiler_interface import get_inductor_factors
+from vllm.compilation.compiler_interface import (
+    get_compilation_pass_source_hash,
+    get_inductor_factors,
+)
 from vllm.compilation.counter import compilation_counter
 from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.config.utils import hash_factors
@@ -573,6 +576,11 @@ def aot_compile_hash_factors(vllm_config: VllmConfig) -> list[str]:
     #    model is created)
     config_hash = vllm_config.compute_hash()
     factors.append(config_hash)
+
+    # Post-grad passes can replace operators without changing the model's
+    # traced forward files. Include them in the early AOT key as well as the
+    # inner compiler key so neither cache layer can serve a stale graph.
+    factors.append(get_compilation_pass_source_hash())
 
     # 2. inductor factors if applicable
     if envs.VLLM_USE_MEGA_AOT_ARTIFACT:

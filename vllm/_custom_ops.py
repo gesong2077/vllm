@@ -612,10 +612,112 @@ def gptq_gemm_rdna3(
     )
 
 
+def gptq_gemm_rdna4(
+    a: torch.Tensor,
+    b_q_weight: torch.Tensor,
+    b_qzeros: torch.Tensor,
+    b_scales: torch.Tensor,
+    b_g_idx: torch.Tensor,
+    use_v2_format: bool,
+) -> torch.Tensor:
+    return torch.ops._rocm_C.gptq_gemm_rdna4(
+        a, b_q_weight, b_qzeros, b_scales, b_g_idx, use_v2_format
+    )
+
+
+def gptq_gemm_rdna4_wmma(
+    a: torch.Tensor,
+    b_q_weight: torch.Tensor,
+    b_qzeros: torch.Tensor,
+    b_scales: torch.Tensor,
+    b_g_idx: torch.Tensor,
+    use_v2_format: bool,
+) -> torch.Tensor:
+    return torch.ops._rocm_C.gptq_gemm_rdna4_wmma(
+        a, b_q_weight, b_qzeros, b_scales, b_g_idx, use_v2_format
+    )
+
+
+def awq_gemm_rdna4(
+    a: torch.Tensor,
+    qweight: torch.Tensor,
+    scales: torch.Tensor,
+    qzeros: torch.Tensor,
+) -> torch.Tensor:
+    return torch.ops._rocm_C.awq_gemm_rdna4(a, qweight, scales, qzeros)
+
+
+def awq_to_gptq_rdna4(packed: torch.Tensor, is_qweight: bool) -> torch.Tensor:
+    return torch.ops._rocm_C.awq_to_gptq_rdna4(packed, is_qweight)
+
+
 if hasattr(torch.ops, "_rocm_C") and hasattr(torch.ops._rocm_C, "gptq_gemm_rdna3"):
 
     @register_fake("_rocm_C::gptq_gemm_rdna3")
     def _gptq_gemm_rdna3_fake(
+        a: torch.Tensor,
+        b_q_weight: torch.Tensor,
+        b_qzeros: torch.Tensor,
+        b_scales: torch.Tensor,
+        b_g_idx: torch.Tensor,
+        use_v2_format: bool,
+    ) -> torch.Tensor:
+        return torch.empty(
+            (a.size(0), b_q_weight.size(1)), dtype=a.dtype, device=a.device
+        )
+
+
+if hasattr(torch.ops, "_rocm_C") and hasattr(torch.ops._rocm_C, "gptq_gemm_rdna4"):
+
+    @register_fake("_rocm_C::gptq_gemm_rdna4")
+    def _gptq_gemm_rdna4_fake(
+        a: torch.Tensor,
+        b_q_weight: torch.Tensor,
+        b_qzeros: torch.Tensor,
+        b_scales: torch.Tensor,
+        b_g_idx: torch.Tensor,
+        use_v2_format: bool,
+    ) -> torch.Tensor:
+        return torch.empty(
+            (a.size(0), b_q_weight.size(1)), dtype=a.dtype, device=a.device
+        )
+
+
+if hasattr(torch.ops, "_rocm_C") and hasattr(torch.ops._rocm_C, "awq_gemm_rdna4"):
+
+    @register_fake("_rocm_C::awq_gemm_rdna4")
+    def _awq_gemm_rdna4_fake(
+        a: torch.Tensor,
+        qweight: torch.Tensor,
+        scales: torch.Tensor,
+        qzeros: torch.Tensor,
+    ) -> torch.Tensor:
+        return torch.empty(
+            (a.size(0), qweight.size(1) * 8), dtype=a.dtype, device=a.device
+        )
+
+
+if hasattr(torch.ops, "_rocm_C") and hasattr(
+    torch.ops._rocm_C, "awq_to_gptq_rdna4"
+):
+
+    @register_fake("_rocm_C::awq_to_gptq_rdna4")
+    def _awq_to_gptq_rdna4_fake(
+        packed: torch.Tensor, is_qweight: bool
+    ) -> torch.Tensor:
+        if is_qweight:
+            return torch.empty(
+                (packed.size(0) // 8, packed.size(1) * 8),
+                dtype=packed.dtype,
+                device=packed.device,
+            )
+        return torch.empty_like(packed)
+
+
+if hasattr(torch.ops, "_rocm_C") and hasattr(torch.ops._rocm_C, "gptq_gemm_rdna4_wmma"):
+
+    @register_fake("_rocm_C::gptq_gemm_rdna4_wmma")
+    def _gptq_gemm_rdna4_wmma_fake(
         a: torch.Tensor,
         b_q_weight: torch.Tensor,
         b_qzeros: torch.Tensor,
@@ -2135,6 +2237,93 @@ def wvSplitKQ(
     out = torch.empty((b.shape[0], a.shape[0]), dtype=out_dtype, device=b.device)
     torch.ops._rocm_C.wvSplitKQ(a, b, bias, out, scale_a, scale_b, cu_count)
     return out
+
+
+def wvSplitKQBlock(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    out_dtype: torch.dtype,
+    scale_a: torch.Tensor,
+    scale_b: torch.Tensor,
+    cu_count: int,
+    bias: torch.Tensor = None,
+) -> torch.Tensor:
+    out = torch.empty((b.shape[0], a.shape[0]), dtype=out_dtype, device=b.device)
+    torch.ops._rocm_C.wvSplitKQBlock(
+        a, b, bias, out, scale_a, scale_b, cu_count
+    )
+    return out
+
+
+if hasattr(torch.ops, "_rocm_C") and hasattr(torch.ops._rocm_C, "wvSplitKQBlock"):
+
+    @register_fake("_rocm_C::wvSplitKQBlock")
+    def _wv_split_kq_block_fake(
+        a: torch.Tensor,
+        b: torch.Tensor,
+        bias: torch.Tensor | None,
+        out: torch.Tensor,
+        scale_a: torch.Tensor,
+        scale_b: torch.Tensor,
+        cu_count: int,
+    ) -> None:
+        return None
+
+
+def fp8_lm_head_refine(
+    local_logits: torch.Tensor,
+    hidden: torch.Tensor,
+    weight: torch.Tensor,
+    partitions: int = 512,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Refine partitioned FP8 lm_head candidates with original weights.
+
+    Returns a shard-local ``(max_values, row_indices)`` pair. Scratch tensors
+    are explicit out-parameters so the underlying three-kernel sequence is
+    safe to capture and replay in a CUDA graph.
+    """
+    batch = local_logits.shape[0]
+    candidate_indices = torch.empty(
+        (batch, partitions), dtype=torch.int32, device=local_logits.device
+    )
+    candidate_logits = torch.empty(
+        (batch, partitions), dtype=local_logits.dtype, device=local_logits.device
+    )
+    out_values = torch.empty(
+        (batch,), dtype=local_logits.dtype, device=local_logits.device
+    )
+    out_indices = torch.empty(
+        (batch,), dtype=torch.int64, device=local_logits.device
+    )
+    torch.ops._rocm_C.fp8_lm_head_refine(
+        local_logits,
+        hidden,
+        weight,
+        candidate_indices,
+        candidate_logits,
+        out_values,
+        out_indices,
+        partitions,
+    )
+    return out_values, out_indices
+
+
+if hasattr(torch.ops, "_rocm_C") and hasattr(
+    torch.ops._rocm_C, "fp8_lm_head_refine"
+):
+
+    @register_fake("_rocm_C::fp8_lm_head_refine")
+    def _fp8_lm_head_refine_fake(
+        local_logits: torch.Tensor,
+        hidden: torch.Tensor,
+        weight: torch.Tensor,
+        candidate_indices: torch.Tensor,
+        candidate_logits: torch.Tensor,
+        out_values: torch.Tensor,
+        out_indices: torch.Tensor,
+        partitions: int,
+    ) -> None:
+        return None
 
 
 # moe

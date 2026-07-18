@@ -1368,11 +1368,26 @@ if(VLLM_GPU_LANG STREQUAL "HIP")
     "csrc/rocm/attention.cu")
 
   set(VLLM_ROCM_HAS_GFX1100 OFF)
+  set(VLLM_ROCM_HAS_GFX12X OFF)
+  set(VLLM_ROCM_HAS_RDNA_W4A16 OFF)
   if(VLLM_GPU_ARCHES MATCHES "gfx1100")
     set(VLLM_ROCM_HAS_GFX1100 ON)
+    set(VLLM_ROCM_HAS_RDNA_W4A16 ON)
+  endif()
+  if(VLLM_GPU_ARCHES MATCHES "gfx1200|gfx1201")
+    set(VLLM_ROCM_HAS_GFX12X ON)
+    set(VLLM_ROCM_HAS_RDNA_W4A16 ON)
+    list(APPEND VLLM_ROCM_EXT_SRC
+      "csrc/rocm/fp8_lm_head_refine.cu"
+      "csrc/rocm/q_gemm_rdna4_wmma.cu")
+  endif()
+  if(VLLM_ROCM_HAS_RDNA_W4A16)
     list(APPEND VLLM_ROCM_EXT_SRC
       "csrc/rocm/q_gemm_rdna3.cu"
-      "csrc/rocm/q_gemm_rdna3_wmma.cu"
+      "csrc/rocm/q_gemm_rdna3_wmma.cu")
+  endif()
+  if(VLLM_ROCM_HAS_GFX1100)
+    list(APPEND VLLM_ROCM_EXT_SRC
       "csrc/rocm/moe_q_gemm_rdna3.cu")
   endif()
 
@@ -1388,6 +1403,9 @@ if(VLLM_GPU_LANG STREQUAL "HIP")
 
   if(VLLM_ROCM_HAS_GFX1100)
     target_compile_definitions(_rocm_C PRIVATE VLLM_ROCM_GFX1100)
+  endif()
+  if(VLLM_ROCM_HAS_GFX12X)
+    target_compile_definitions(_rocm_C PRIVATE VLLM_ROCM_GFX12X)
   endif()
 endif()
 

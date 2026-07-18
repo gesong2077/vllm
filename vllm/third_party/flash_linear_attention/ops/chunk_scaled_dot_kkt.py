@@ -28,6 +28,29 @@ if current_platform.is_rocm():
     _CAST_DOT_TO_K_DTYPE = on_gfx1x()
 
 
+def _chunk_scaled_dot_kkt_configs() -> list[triton.Config]:
+    # The generic 27-config search is particularly expensive during Qwen GDN
+    # warmup because each candidate processes the full profile sequence. On
+    # gfx1201, BK=32 / 4 warps / 2 stages is also the stable winner at 4K,
+    # 8K, and 32K tokens; larger BK or additional stages are substantially
+    # slower. Pin that measured configuration and retain the generic search
+    # space unchanged on other architectures.
+    from vllm.platforms import current_platform
+
+    if current_platform.is_rocm():
+        from vllm.platforms.rocm import on_gfx12x
+
+        if on_gfx12x():
+            return [triton.Config({"BK": 32}, num_warps=4, num_stages=2)]
+
+    return [
+        triton.Config({"BK": BK}, num_warps=num_warps, num_stages=num_stages)
+        for BK in (32, 64, 128)
+        for num_warps in (2, 4, 8)
+        for num_stages in (2, 3, 4)
+    ]
+
+
 @triton.heuristics(
     {
         "USE_G": lambda args: args["g"] is not None,
@@ -35,13 +58,9 @@ if current_platform.is_rocm():
     }
 )
 @triton.autotune(
-    configs=[
-        triton.Config({"BK": BK}, num_warps=num_warps, num_stages=num_stages)
-        for BK in [32, 64, 128]
-        for num_warps in [2, 4, 8]
-        for num_stages in [2, 3, 4]
-    ],
+    configs=_chunk_scaled_dot_kkt_configs(),
     key=["H", "K", "BT", "IS_VARLEN"],
+    cache_results=True,
 )
 @triton.jit(do_not_specialize=["T"])
 def chunk_scaled_dot_kkt_fwd_kernel(

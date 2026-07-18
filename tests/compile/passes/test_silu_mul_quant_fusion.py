@@ -261,14 +261,15 @@ TEST_KERNELS = ROCM_KERNELS if current_platform.is_rocm() else CUDA_KERNELS
                 not current_platform.is_rocm(), reason="ROCm only"
             ),
         ),
-        # Block quant fusion for per-group FP8 (CUDA only).
+        # Block quant fusion for per-group FP8 (CUDA and ROCm).
         *[
             pytest.param(
                 partial(TestSiluMulBlockQuantModel, is_scale_transposed=transposed),
                 True,
                 None,
                 marks=pytest.mark.skipif(
-                    not current_platform.is_cuda(), reason="CUDA only"
+                    not current_platform.is_cuda_alike(),
+                    reason="CUDA-like platforms only",
                 ),
                 id=f"TestSiluMulBlockQuant-transposed={transposed}",
             )

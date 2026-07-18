@@ -6,12 +6,16 @@ import argparse
 import json
 import multiprocessing as mp
 import os
+import re
+import tempfile
 import time
 from datetime import datetime
+from pathlib import Path
 from typing import Any
 
 import torch
 from tqdm import tqdm
+from triton.compiler.errors import CompilationError
 
 from vllm.model_executor.layers.quantization.utils.fp8_utils import (
     _w8a8_triton_block_scaled_mm,
@@ -34,6 +38,14 @@ DTYPE_MAP = {
     "bfloat16": torch.bfloat16,
 }
 
+QWEN3_X_27B_TP2_SHAPES = [
+    (17408, 5120),  # MLP gate_up projection
+    (5120, 8704),  # MLP down projection
+    (8192, 5120),  # GDN qkvz projection
+    (7168, 5120),  # full-attention qkv+gate projection
+    (5120, 3072),  # full-attention output projection
+]
+
 
 def w8a8_block_matmul(
     A: torch.Tensor,
@@ -43,7 +55,8 @@ def w8a8_block_matmul(
     block_size: list[int],
     config: dict[str, Any],
     output_dtype: torch.dtype = torch.float16,
-) -> torch.Tensor:
+    return_compiled_kernel: bool = False,
+) -> torch.Tensor | tuple[torch.Tensor, Any]:
     """This function performs matrix multiplication with
     block-wise quantization.
 
@@ -88,7 +101,7 @@ def w8a8_block_matmul(
     else:
         raise RuntimeError("Currently, only support tune w8a8 block fp8 kernel.")
 
-    kernel[grid](
+    compiled_kernel = kernel[grid](
         A,
         B,
         C,
@@ -112,7 +125,34 @@ def w8a8_block_matmul(
         **config,
     )
 
+    if return_compiled_kernel:
+        return C, compiled_kernel
     return C
+
+
+def get_compiled_kernel_resources(compiled_kernel: Any) -> dict[str, Any]:
+    """Extract the launch metadata and AMD register counts for reporting."""
+    metadata = compiled_kernel.metadata
+    asm = compiled_kernel.asm.get("amdgcn", "")
+
+    def find_int(pattern: str) -> int | None:
+        match = re.search(pattern, asm)
+        return int(match.group(1)) if match else None
+
+    return {
+        "vgpr": find_int(r"\.amdhsa_next_free_vgpr (\d+)"),
+        "sgpr": find_int(r"\.amdhsa_next_free_sgpr (\d+)"),
+        "group_segment_bytes": find_int(
+            r"\.amdhsa_group_segment_fixed_size (\d+)"
+        ),
+        "triton_shared_bytes": getattr(metadata, "shared", None),
+        "num_warps": getattr(metadata, "num_warps", None),
+        "num_stages": getattr(metadata, "num_stages", None),
+        "waves_per_eu": getattr(metadata, "waves_per_eu", None),
+        "matrix_instr_nonkdim": getattr(metadata, "matrix_instr_nonkdim", None),
+        "num_ctas": getattr(metadata, "num_ctas", None),
+        "wmma_instructions": len(re.findall(r"\bv_wmma_", asm)),
+    }
 
 
 def get_configs_compute_bound():
@@ -136,7 +176,119 @@ def get_configs_compute_bound():
     return configs
 
 
-def get_weight_shapes(tp_size):
+def get_configs_rdna4_quick():
+    """Compact search space for 128x128 block-FP8 on RDNA4.
+
+    RDNA4 WMMA requires at least 16 rows.  Including that tile is important
+    for decode, where the generic 64-row tile repeats a single activation row
+    64 times.  The reduced space is also small enough to tune during local
+    bring-up instead of spending hours on the generic CUDA-oriented sweep.
+    """
+    configs = []
+    for num_stages in [1, 2]:
+        for block_m in [16, 32, 64, 128]:
+            for block_n in [128, 256]:
+                for num_warps in [4, 8]:
+                    for group_size in [1, 8, 32]:
+                        configs.append(
+                            {
+                                "BLOCK_SIZE_M": block_m,
+                                "BLOCK_SIZE_N": block_n,
+                                "BLOCK_SIZE_K": 128,
+                                "GROUP_SIZE_M": group_size,
+                                "num_warps": num_warps,
+                                "num_stages": num_stages,
+                            }
+                        )
+    return configs
+
+
+def get_configs_rdna4_prefill():
+    """Focused gfx1201 prefill candidates for 128x128 block FP8.
+
+    The current R9700 configs are anchored at 64x128x128/4 waves for large M
+    and 64x256x128/8 waves for M=512.  Cached gfx1201 assembly shows those
+    kernels use roughly 239 VGPRs/thread.  This space explores smaller tiles
+    and explicit AMD scheduling hints without the invalid num_ctas>1 setting
+    (Triton reports that gfx1201 does not support multi-CTA launch).
+
+    BLOCK_K=64 remains numerically valid because it divides the 128-wide scale
+    group.  Likewise BLOCK_N=64 tiles never cross a 128-wide weight-scale
+    group.  Every candidate is still sampled against the current config before
+    it is timed.
+    """
+    geometries = [
+        # BLOCK_M, BLOCK_N, BLOCK_K, num_warps
+        (32, 128, 128, 4),
+        (32, 128, 128, 8),
+        (64, 64, 128, 4),
+        (64, 128, 64, 4),
+        (64, 128, 64, 8),
+        (64, 128, 128, 4),
+        (64, 128, 128, 8),
+        (64, 256, 128, 8),
+        (128, 128, 128, 8),
+    ]
+    compiler_hints = [
+        # matrix_instr_nonkdim, waves_per_eu
+        (0, 0),
+        (16, 0),
+        (0, 2),
+        (16, 2),
+    ]
+    configs = []
+    for block_m, block_n, block_k, num_warps in geometries:
+        hints = list(compiler_hints)
+        # Smaller-register tiles can also plausibly sustain four resident
+        # waves/EU; the current 64x128 and 64x256 tiles generally cannot.
+        if block_m == 32 or (block_m == 64 and num_warps == 8):
+            hints += [(0, 4), (16, 4)]
+        for group_size in [8, 32]:
+            for matrix_instr_nonkdim, waves_per_eu in hints:
+                configs.append(
+                    {
+                        "BLOCK_SIZE_M": block_m,
+                        "BLOCK_SIZE_N": block_n,
+                        "BLOCK_SIZE_K": block_k,
+                        "GROUP_SIZE_M": group_size,
+                        "num_warps": num_warps,
+                        "num_stages": 1,
+                        "matrix_instr_nonkdim": matrix_instr_nonkdim,
+                        "waves_per_eu": waves_per_eu,
+                        "num_ctas": 1,
+                    }
+                )
+
+    # Stage 2 can hide more of a long K loop, but cached assembly shows a
+    # substantial register/shared-memory increase. Restrict it to production
+    # anchor geometries instead of multiplying the entire search space.
+    for block_n, num_warps in [(128, 4), (256, 8)]:
+        for group_size in [8, 32]:
+            for matrix_instr_nonkdim in [0, 16]:
+                configs.append(
+                    {
+                        "BLOCK_SIZE_M": 64,
+                        "BLOCK_SIZE_N": block_n,
+                        "BLOCK_SIZE_K": 128,
+                        "GROUP_SIZE_M": group_size,
+                        "num_warps": num_warps,
+                        "num_stages": 2,
+                        "matrix_instr_nonkdim": matrix_instr_nonkdim,
+                        "waves_per_eu": 0,
+                        "num_ctas": 1,
+                    }
+                )
+    return configs
+
+
+def get_weight_shapes(tp_size, model):
+    if model in ("qwen3_5_27b", "qwen3_6_27b"):
+        if tp_size != 2:
+            raise ValueError("Qwen3.x-27B tuning shapes currently require TP=2")
+        # Runtime (N, K) shapes after TP=2 partitioning.  Duplicate shapes
+        # shared by attention and GDN projections are intentionally omitted.
+        return QWEN3_X_27B_TP2_SHAPES
+
     # NOTE(HandH1998): The weight shapes only works for DeepSeek-V3.
     # Modify them, if you tune for another different model.
     # cannot TP
@@ -172,15 +324,56 @@ def get_weight_shapes(tp_size):
     return weight_shapes
 
 
+class CandidateIncorrectError(RuntimeError):
+    pass
+
+
 def benchmark_config(
-    A, B, As, Bs, block_size, config, out_dtype=torch.float16, num_iters=10
+    A,
+    B,
+    As,
+    Bs,
+    block_size,
+    config,
+    out_dtype=torch.float16,
+    num_iters=10,
+    reference_sample=None,
+    sample_rows=None,
+    sample_cols=None,
 ):
     def run():
-        w8a8_block_matmul(A, B, As, Bs, block_size, config, out_dtype)
+        return w8a8_block_matmul(A, B, As, Bs, block_size, config, out_dtype)
 
     torch.accelerator.synchronize()
-    # JIT complication & warmup
-    for _ in range(5):
+    # Compile once, capture actual ISA resource metadata, and sample the
+    # output before timing. Sampling catches scale-group mistakes from smaller
+    # BLOCK_N/BLOCK_K candidates without a full MxN reference comparison.
+    first_output, compiled_kernel = w8a8_block_matmul(
+        A,
+        B,
+        As,
+        Bs,
+        block_size,
+        config,
+        out_dtype,
+        return_compiled_kernel=True,
+    )
+    torch.accelerator.synchronize()
+    output_sample = first_output.index_select(0, sample_rows).index_select(
+        1, sample_cols
+    )
+    if reference_sample is not None and not torch.allclose(
+        output_sample.float(), reference_sample.float(), rtol=0.03, atol=2e-3
+    ):
+        max_abs = (output_sample.float() - reference_sample.float()).abs().max()
+        raise CandidateIncorrectError(
+            f"sample differs from current config (max_abs={max_abs.item():.6g})"
+        )
+    resources = get_compiled_kernel_resources(compiled_kernel)
+    del first_output
+
+    # Remaining warmup launches.
+    for _ in range(4):
         run()
     torch.accelerator.synchronize()
 
@@ -195,11 +388,21 @@ def benchmark_config(
         end_event.record()
         end_event.synchronize()
         latencies.append(start_event.elapsed_time(end_event))
-    avg = sum(latencies) / (num_iters * 10) * 1000  # us
-    return avg
+    avg = sum(latencies) / num_iters * 1000  # us
+    return avg, resources, output_sample
 
 
-def tune(M, N, K, block_size, out_dtype, search_space, input_type):
+def tune(
+    M,
+    N,
+    K,
+    block_size,
+    out_dtype,
+    search_space,
+    input_type,
+    baseline_config,
+    weight_scale_dtype,
+):
     factor_for_scale = 1e-2
 
     if input_type == "fp8":
@@ -215,6 +418,7 @@ def tune(M, N, K, block_size, out_dtype, search_space, input_type):
             (torch.rand(N, K, dtype=torch.float32, device="cuda") - 0.5) * 2 * fp8_max
         )
         B = B_fp32.clamp(min=fp8_min, max=fp8_max).to(torch.float8_e4m3fn)
+        del A_fp32, B_fp32
     else:
         raise RuntimeError("Currently, only support tune w8a8 block fp8 kernel.")
 
@@ -226,13 +430,36 @@ def tune(M, N, K, block_size, out_dtype, search_space, input_type):
     Bs = (
         torch.rand(n_tiles, k_tiles, dtype=torch.float32, device="cuda")
         * factor_for_scale
+    ).to(weight_scale_dtype)
+
+    sample_rows = torch.linspace(
+        0, M - 1, min(M, 16), device="cuda", dtype=torch.long
+    )
+    sample_cols = torch.linspace(
+        0, N - 1, min(N, 32), device="cuda", dtype=torch.long
+    )
+    baseline_time, baseline_resources, reference_sample = benchmark_config(
+        A,
+        B,
+        As,
+        Bs,
+        block_size,
+        baseline_config,
+        out_dtype,
+        num_iters=10,
+        sample_rows=sample_rows,
+        sample_cols=sample_cols,
     )
 
-    best_config = None
-    best_time = float("inf")
+    best_config = baseline_config
+    best_time = baseline_time
+    best_resources = baseline_resources
+    rejected = 0
     for config in tqdm(search_space):
+        if config == baseline_config:
+            continue
         try:
-            kernel_time = benchmark_config(
+            kernel_time, resources, _ = benchmark_config(
                 A,
                 B,
                 As,
@@ -241,108 +468,236 @@ def tune(M, N, K, block_size, out_dtype, search_space, input_type):
                 config,
                 out_dtype,
                 num_iters=10,
+                reference_sample=reference_sample,
+                sample_rows=sample_rows,
+                sample_cols=sample_cols,
             )
-        except triton.runtime.autotuner.OutOfResources:
+        except (
+            triton.runtime.autotuner.OutOfResources,
+            CompilationError,
+            CandidateIncorrectError,
+        ) as exc:
             # Some configurations may be invalid and fail to compile.
+            rejected += 1
+            print(f"Rejected config={config}: {exc}")
             continue
 
         if kernel_time < best_time:
             best_time = kernel_time
             best_config = config
+            best_resources = resources
     now = datetime.now()
-    print(f"{now.ctime()}] Completed tuning for batch_size={M}")
-    assert best_config is not None
-    return best_config
+    print(
+        f"{now.ctime()}] Completed tuning for M={M}, N={N}, K={K}: "
+        f"baseline={baseline_time:.2f}us best={best_time:.2f}us "
+        f"speedup={baseline_time / best_time:.3f}x rejected={rejected} "
+        f"config={best_config} resources={best_resources}"
+    )
+    return {
+        "M": M,
+        "N": N,
+        "K": K,
+        "config": best_config,
+        "best_us": best_time,
+        "baseline_us": baseline_time,
+        "speedup": baseline_time / best_time,
+        "resources": best_resources,
+        "baseline_config": baseline_config,
+        "baseline_resources": baseline_resources,
+        "rejected": rejected,
+    }
 
 
-def save_configs(
+def get_config_file_name(
     N,
     K,
     block_n,
     block_k,
-    configs,
-    save_path,
+    device_name,
     input_type="fp8",
-) -> None:
-    os.makedirs(save_path, exist_ok=True)
-    device_name = get_device_name_as_file_name()
-    json_file_name = (
+) -> str:
+    return (
         f"N={N},K={K},device_name={device_name},dtype={input_type}_w8a8,"
         f"block_shape=[{block_n},{block_k}].json"
     )
 
-    config_file_path = os.path.join(save_path, json_file_name)
-    print(f"Writing best config to {config_file_path}...")
 
-    with open(config_file_path, "w") as f:
-        json.dump(configs, f, indent=4)
-        f.write("\n")
+def get_fallback_config(block_n, block_k):
+    return {
+        "BLOCK_SIZE_M": 64,
+        "BLOCK_SIZE_N": block_n,
+        "BLOCK_SIZE_K": block_k,
+        "GROUP_SIZE_M": 32,
+        "num_warps": 4,
+        "num_stages": 2,
+    }
+
+
+def load_baseline_config(args, M, N, K):
+    file_name = get_config_file_name(
+        N,
+        K,
+        args.block_n,
+        args.block_k,
+        args.device_name.replace(" ", "_"),
+        args.input_type,
+    )
+    config_path = Path(args.baseline_path) / file_name
+    if not config_path.exists():
+        print(f"Baseline JSON not found at {config_path}; using fallback config")
+        return get_fallback_config(args.block_n, args.block_k)
+    with config_path.open() as f:
+        configs = {int(key): value for key, value in json.load(f).items()}
+    return configs[min(configs, key=lambda batch: abs(batch - M))]
+
+
+def atomic_write_json(path: Path, value: Any) -> None:
+    """Write one complete JSON document, then atomically publish it."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as temp_file:
+            temp_path = Path(temp_file.name)
+            json.dump(value, temp_file, indent=4)
+            temp_file.write("\n")
+            temp_file.flush()
+            os.fsync(temp_file.fileno())
+        os.replace(temp_path, path)
+    finally:
+        if temp_path is not None and temp_path.exists():
+            temp_path.unlink()
+
+
+def merge_and_save_configs(args, results) -> None:
+    """Parent-only merge of worker results into per-shape config JSONs."""
+    updates: dict[tuple[int, int], dict[int, dict[str, Any]]] = {}
+    for result in results:
+        shape = (result["N"], result["K"])
+        updates.setdefault(shape, {})[result["M"]] = result["config"]
+
+    for (N, K), shape_updates in updates.items():
+        file_name = get_config_file_name(
+            N,
+            K,
+            args.block_n,
+            args.block_k,
+            args.device_name.replace(" ", "_"),
+            args.input_type,
+        )
+        output_path = Path(args.save_path) / file_name
+        merged = {}
+        if output_path.exists():
+            with output_path.open() as f:
+                merged = {int(key): value for key, value in json.load(f).items()}
+        merged.update(shape_updates)
+        ordered = {str(key): merged[key] for key in sorted(merged)}
+        print(f"Parent atomically writing merged configs to {output_path}")
+        atomic_write_json(output_path, ordered)
+
+    if args.report_path:
+        serializable_results = sorted(
+            results, key=lambda item: (item["N"], item["K"], item["M"])
+        )
+        atomic_write_json(Path(args.report_path), serializable_results)
+
+
+def get_search_space(name):
+    if name == "rdna4_prefill":
+        return get_configs_rdna4_prefill()
+    if name == "rdna4_quick":
+        return get_configs_rdna4_quick()
+    return get_configs_compute_bound()
 
 
 def tune_on_gpu(args_dict):
     """Run tuning on a specific GPU."""
     gpu_id = args_dict["gpu_id"]
-    batch_sizes = args_dict["batch_sizes"]
-    weight_shapes = args_dict["weight_shapes"]
+    work_items = args_dict["work_items"]
     args = args_dict["args"]
 
     torch.accelerator.set_device_index(gpu_id)
-    print(f"Starting tuning on GPU {gpu_id} with batch sizes {batch_sizes}")
+    print(f"Starting tuning on GPU {gpu_id} with {len(work_items)} work items")
 
     block_n = args.block_n
     block_k = args.block_k
     out_dtype = DTYPE_MAP[args.out_dtype]
-    save_path = args.save_path
     input_type = args.input_type
+    weight_scale_dtype = DTYPE_MAP[args.weight_scale_dtype]
 
-    search_space = get_configs_compute_bound()
+    search_space = get_search_space(args.search_space)
     search_space = [
-        config for config in search_space if block_k % config["BLOCK_SIZE_K"] == 0
+        config
+        for config in search_space
+        if block_k % config["BLOCK_SIZE_K"] == 0
+        and (
+            block_n % config["BLOCK_SIZE_N"] == 0
+            or config["BLOCK_SIZE_N"] % block_n == 0
+        )
     ]
 
     start = time.time()
-    for shape in tqdm(weight_shapes, desc=f"GPU {gpu_id} - Shapes"):
-        N, K = shape[0], shape[1]
-        print(f"[GPU {gpu_id}] Tune for weight shape of `N: {N}, K: {K}`")
-        benchmark_results = [
+    results = []
+    for M, N, K in tqdm(work_items, desc=f"GPU {gpu_id} - M/N/K"):
+        print(f"[GPU {gpu_id}] Tune M={M}, N={N}, K={K}")
+        baseline_config = load_baseline_config(args, M, N, K)
+        results.append(
             tune(
-                batch_size,
+                M,
                 N,
                 K,
                 [block_n, block_k],
                 out_dtype,
                 search_space,
                 input_type,
+                baseline_config,
+                weight_scale_dtype,
             )
-            for batch_size in tqdm(batch_sizes, desc=f"GPU {gpu_id} - Batch sizes")
-        ]
-        best_configs = {M: config for M, config in zip(batch_sizes, benchmark_results)}
-        save_configs(N, K, block_n, block_k, best_configs, save_path, input_type)
+        )
+        torch.cuda.empty_cache()
 
     end = time.time()
     print(f"Tuning on GPU {gpu_id} took {end - start:.2f} seconds")
+    return results
 
 
-def distribute_batch_sizes(batch_sizes, num_gpus):
-    """Distribute batch sizes across available GPUs."""
-    batches_per_gpu = []
-    for i in range(num_gpus):
-        start_idx = i * len(batch_sizes) // num_gpus
-        end_idx = (i + 1) * len(batch_sizes) // num_gpus
-        batches_per_gpu.append(batch_sizes[start_idx:end_idx])
-    return batches_per_gpu
+def distribute_items(items, num_gpus):
+    """Round-robin independent M/N/K jobs across workers."""
+    return [items[gpu_id::num_gpus] for gpu_id in range(num_gpus)]
 
 
 def main(args):
     print(args)
+    if args.batch_size is not None and args.batch_sizes is not None:
+        raise ValueError("--batch-size and --batch-sizes are mutually exclusive")
+    search_space = get_search_space(args.search_space)
+    if args.print_search_space:
+        print(json.dumps(search_space, indent=2))
+        print(f"Total candidate configs: {len(search_space)}")
+        return
+
     num_gpus = torch.accelerator.device_count()
     if num_gpus == 0:
         raise RuntimeError("No GPU available for tuning")
+    if args.num_gpus is not None:
+        num_gpus = min(num_gpus, args.num_gpus)
     print(f"Found {num_gpus} GPUs for parallel tuning")
 
     torch.cuda.init()
 
-    if args.batch_size is None:
+    if args.batch_sizes is not None:
+        batch_sizes = args.batch_sizes
+    elif args.batch_size is not None:
+        batch_sizes = [args.batch_size]
+    elif args.model in ("qwen3_5_27b", "qwen3_6_27b"):
+        batch_sizes = [512, 4096, 8192]
+    else:
         batch_sizes = [
             1,
             2,
@@ -363,30 +718,40 @@ def main(args):
             3072,
             4096,
         ]
-    else:
-        batch_sizes = [args.batch_size]
-        num_gpus = 1  # If only one batch size, use only one GPU
 
-    weight_shapes = get_weight_shapes(args.tp_size)
+    weight_shapes = (
+        [tuple(shape) for shape in args.shape]
+        if args.shape
+        else get_weight_shapes(args.tp_size, args.model)
+    )
+    work_items = [
+        (M, N, K) for N, K in weight_shapes for M in sorted(set(batch_sizes))
+    ]
+    num_gpus = min(num_gpus, len(work_items))
 
-    batches_per_gpu = distribute_batch_sizes(batch_sizes, num_gpus)
+    # Workers may tune different M values of the same shape concurrently, but
+    # they only return Python records. Only this parent process ever merges or
+    # publishes a per-shape JSON file.
+    work_per_gpu = distribute_items(work_items, num_gpus)
 
     process_args = []
     for gpu_id in range(num_gpus):
         process_args.append(
             {
                 "gpu_id": gpu_id,
-                "batch_sizes": batches_per_gpu[gpu_id],
-                "weight_shapes": weight_shapes,  # Each GPU processes all weight shapes
+                "work_items": work_per_gpu[gpu_id],
                 "args": args,
             }
         )
 
     ctx = mp.get_context("spawn")
     with ctx.Pool(num_gpus) as pool:
-        pool.map(tune_on_gpu, process_args)
+        worker_results = pool.map(tune_on_gpu, process_args)
 
-    print("Multi-GPU tuning completed")
+    results = [result for worker_result in worker_results for result in worker_result]
+    merge_and_save_configs(args, results)
+
+    print(f"Multi-GPU tuning completed with {len(results)} M/N/K results")
 
 
 if __name__ == "__main__":
@@ -400,17 +765,57 @@ Then copy to model_executor/layers/quantization/utils/configs
     )
 
     parser.add_argument("--tp-size", "-tp", type=int, default=8)
+    parser.add_argument(
+        "--model",
+        choices=["deepseek_v3", "qwen3_5_27b", "qwen3_6_27b"],
+        default="deepseek_v3",
+    )
+    parser.add_argument(
+        "--search-space",
+        choices=["full", "rdna4_quick", "rdna4_prefill"],
+        default="full",
+    )
     parser.add_argument("--input-type", type=str, choices=["fp8"], default="fp8")
     parser.add_argument(
         "--out-dtype",
         type=str,
         choices=["float32", "float16", "bfloat16", "half"],
-        default="float16",
+        default="bfloat16",
     )
     parser.add_argument("--block-n", type=int, default=128)
     parser.add_argument("--block-k", type=int, default=128)
     parser.add_argument("--batch-size", type=int, required=False)
+    parser.add_argument("--batch-sizes", type=int, nargs="+")
+    parser.add_argument(
+        "--shape",
+        type=int,
+        nargs=2,
+        action="append",
+        metavar=("N", "K"),
+        help="Limit tuning to one or more explicit weight shapes.",
+    )
+    parser.add_argument("--num-gpus", type=int)
+    parser.add_argument(
+        "--device-name",
+        default="AMD Radeon R9700",
+        help="Device name embedded in baseline/output JSON filenames.",
+    )
+    parser.add_argument(
+        "--baseline-path",
+        default=str(
+            Path(__file__).resolve().parents[2]
+            / "vllm/model_executor/layers/quantization/utils/configs"
+        ),
+    )
+    parser.add_argument(
+        "--weight-scale-dtype",
+        choices=["float32", "bfloat16"],
+        default="bfloat16",
+        help="Match Qwen checkpoint weight_scale dtype; activation scales stay fp32.",
+    )
     parser.add_argument("--save-path", type=str, default="./")
+    parser.add_argument("--report-path", type=str)
+    parser.add_argument("--print-search-space", action="store_true")
     args = parser.parse_args()
 
     main(args)

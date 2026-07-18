@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import functools
+import importlib
 from collections.abc import Callable
 
 import torch
@@ -47,6 +48,46 @@ def is_aiter_found() -> bool:
 # been checked in forward passes that are torch compiled.
 # we keep this global outside to not cause torch compile breaks.
 IS_AITER_FOUND = is_aiter_found()
+
+
+def _probe_gfx12_aiter_gated_rms_quant() -> bool:
+    """Check the narrow gfx12 AITER gated-RMSNorm fusion capability.
+
+    This is deliberately independent from ``is_aiter_found_and_supported``:
+    the latter gates the full AITER integration to Instinct GPUs.  The Triton
+    gated-RMSNorm kernel is also useful on gfx12, but enabling it must not make
+    unrelated AITER GEMM, MoE, RMSNorm, or quantization paths eligible.
+    """
+    if not envs.VLLM_ROCM_USE_AITER_GATED_RMS_QUANT:
+        return False
+
+    if (
+        not current_platform.is_rocm()
+        or not IS_AITER_FOUND
+        or not envs.VLLM_ROCM_USE_AITER
+    ):
+        return False
+
+    from vllm.platforms.rocm import on_gfx12x, on_mi3xx
+
+    # Mixed gfx12 + Instinct visibility follows the existing full AITER path;
+    # avoid duplicate op registration and duplicate fusion passes.
+    if not on_gfx12x() or on_mi3xx():
+        return False
+
+    try:
+        quant_module = importlib.import_module("aiter.ops.triton.quant")
+        if not hasattr(quant_module, "fused_rms_gated_fp8_group_quant"):
+            return False
+    except Exception:
+        # AITER is optional. A partial/older installation must behave exactly
+        # like AITER being absent rather than breaking vLLM import.
+        return False
+    return True
+
+
+GFX12_AITER_GATED_RMS_QUANT_AVAILABLE = _probe_gfx12_aiter_gated_rms_quant()
+_GFX12_AITER_GATED_RMS_QUANT_REGISTERED = False
 
 
 def is_aiter_found_and_supported() -> bool:
@@ -1161,6 +1202,64 @@ def _rocm_aiter_fused_rms_gated_fp8_group_quant_fake(
         torch.empty_like(x, dtype=FP8_DTYPE, device=x.device),
         torch.empty(scale_shape, dtype=torch.float32, device=x.device),
     )
+
+
+def _rocm_gfx12_aiter_fused_rms_gated_fp8_group_quant_impl(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None,
+    z: torch.Tensor,
+    eps: float,
+    norm_before_gate: bool,
+    activation: str,
+    group_size: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """gfx12 gated fusion matching native _C group-quant scale semantics."""
+    from aiter.ops.triton.quant import fused_rms_gated_fp8_group_quant
+    from vllm.model_executor.layers.quantization.utils.quant_utils import (
+        get_fp8_min_max,
+    )
+
+    fp8_min, fp8_max = get_fp8_min_max()
+    return fused_rms_gated_fp8_group_quant(
+        x,
+        weight,
+        bias,
+        z,
+        eps,
+        norm_before_gate=norm_before_gate,
+        activation=activation,
+        out_dtype=FP8_DTYPE,
+        fp8_min=fp8_min,
+        fp8_max=fp8_max,
+        # Match _C.per_token_group_fp8_quant's absmax=max(absmax, 1e-10).
+        fp8_min_scaling_factor=1e-10 / fp8_max,
+        group_size=group_size,
+        # RMSNormGated returns x.dtype before native group quantization.
+        round_output_to_input_dtype=True,
+    )
+
+
+def is_gfx12_aiter_gated_rms_quant_available() -> bool:
+    """Whether the dedicated gfx12 gated-RMSNorm fusion can be used."""
+    return GFX12_AITER_GATED_RMS_QUANT_AVAILABLE
+
+
+def _register_gfx12_aiter_gated_rms_quant_op() -> None:
+    """Register only the gfx12 gated-RMSNorm + FP8 custom op."""
+    global _GFX12_AITER_GATED_RMS_QUANT_REGISTERED
+    if (
+        not GFX12_AITER_GATED_RMS_QUANT_AVAILABLE
+        or _GFX12_AITER_GATED_RMS_QUANT_REGISTERED
+    ):
+        return
+
+    direct_register_custom_op(
+        op_name="rocm_aiter_fused_rms_gated_fp8_group_quant",
+        op_func=_rocm_gfx12_aiter_fused_rms_gated_fp8_group_quant_impl,
+        fake_impl=_rocm_aiter_fused_rms_gated_fp8_group_quant_fake,
+    )
+    _GFX12_AITER_GATED_RMS_QUANT_REGISTERED = True
 
 
 def _rocm_aiter_group_fp8_quant_impl(
@@ -3152,3 +3251,4 @@ class rocm_aiter_ops:
 
 
 rocm_aiter_ops.register_ops_once()
+_register_gfx12_aiter_gated_rms_quant_op()

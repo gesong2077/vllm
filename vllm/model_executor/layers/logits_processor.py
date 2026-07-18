@@ -164,14 +164,21 @@ class LogitsProcessor(PluggableLayer):
         are gathered and reduced. Communication: O(batch * 2 * tp_size) vs
         O(batch * vocab_size).
         """
+        logits = lm_head.quant_method.apply(lm_head, hidden_states, bias=embedding_bias)
+        return self.get_top_tokens_from_local_logits(lm_head, logits)
+
+    def get_top_tokens_from_local_logits(
+        self,
+        lm_head: VocabParallelEmbedding,
+        logits: torch.Tensor,
+    ) -> torch.Tensor:
+        """Reduce already-computed vocab-shard logits to global argmax."""
         if self.scale <= 0.0 and self.scale != 1.0:
             raise ValueError(
                 "The local argmax reduction optimization is not supported for "
                 "non-positive logit scaling factors."
             )
         tp_size = get_tensor_model_parallel_world_size()
-
-        logits = self._apply_head(lm_head, hidden_states, embedding_bias)
         if self.soft_cap is not None:
             logits = torch.tanh(logits / self.soft_cap) * self.soft_cap
         if self.scale != 1.0:
@@ -183,6 +190,35 @@ class LogitsProcessor(PluggableLayer):
             logits[..., -num_pad:] = -float("inf")
 
         local_max_vals, local_max_indices = logits.max(dim=-1)
+
+        return self.get_top_tokens_from_local_candidates(
+            lm_head, local_max_vals.unsqueeze(-1), local_max_indices.unsqueeze(-1)
+        )
+
+    def get_top_tokens_from_local_candidates(
+        self,
+        lm_head: VocabParallelEmbedding,
+        candidate_logits: torch.Tensor,
+        candidate_indices: torch.Tensor,
+    ) -> torch.Tensor:
+        """Reduce a small set of shard-local candidates to global argmax."""
+        if self.scale <= 0.0 and self.scale != 1.0:
+            raise ValueError(
+                "The local argmax reduction optimization is not supported for "
+                "non-positive logit scaling factors."
+            )
+        tp_size = get_tensor_model_parallel_world_size()
+        if self.soft_cap is not None:
+            candidate_logits = (
+                torch.tanh(candidate_logits / self.soft_cap) * self.soft_cap
+            )
+        if self.scale != 1.0:
+            candidate_logits = candidate_logits * self.scale
+
+        local_max_vals, best_candidate = candidate_logits.max(dim=-1)
+        local_max_indices = candidate_indices.gather(
+            dim=-1, index=best_candidate.unsqueeze(-1)
+        ).squeeze(-1)
 
         # Convert shard-local indices to global vocab indices.
         vocab_start = lm_head.shard_indices.org_vocab_start_index
@@ -199,7 +235,7 @@ class LogitsProcessor(PluggableLayer):
         # [batch, 2] -> [batch, 2 * tp_size]
         gathered = tensor_model_parallel_all_gather(local_pair, dim=-1)
         # [batch, tp_size, 2] where [:, :, 0]=values, [:, :, 1]=indices
-        gathered = gathered.view(hidden_states.shape[0], tp_size, 2)
+        gathered = gathered.view(candidate_logits.shape[0], tp_size, 2)
         max_rank_idx = gathered[:, :, 0].argmax(dim=-1, keepdim=True)
         top_tokens = gathered[:, :, 1].gather(dim=-1, index=max_rank_idx)
         return top_tokens.squeeze(-1).to(torch.int64)

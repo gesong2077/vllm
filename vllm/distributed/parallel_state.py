@@ -25,7 +25,9 @@ If you only need to use the distributed environment without model/pipeline
 
 import contextlib
 import gc
+import os
 import pickle
+import traceback
 import weakref
 from collections import namedtuple
 from collections.abc import Callable
@@ -1450,6 +1452,7 @@ def graph_capture(
     context = graph_capture_context or GraphCaptureContext(
         torch.cuda.Stream(device=device)
     )
+    _patch_torch_dist_for_capture_trace()
     with get_tp_group().graph_capture(context), get_pp_group().graph_capture(context):
         yield context
 
@@ -1457,6 +1460,66 @@ def graph_capture(
 logger = init_logger(__name__)
 
 _ENABLE_CUSTOM_ALL_REDUCE = True
+_TORCH_DIST_TRACE_PATCHED = False
+
+
+def _patch_torch_dist_for_capture_trace() -> None:
+    global _TORCH_DIST_TRACE_PATCHED
+    if _TORCH_DIST_TRACE_PATCHED:
+        return
+    if os.environ.get("VLLM_TRACE_TORCH_DIST_FALLBACK", "0") != "1":
+        return
+    _TORCH_DIST_TRACE_PATCHED = True
+
+    def _wrap(name: str) -> None:
+        original = getattr(torch.distributed, name, None)
+        if original is None:
+            return
+
+        def traced(*args, **kwargs):
+            tensor = None
+            for arg in args:
+                if isinstance(arg, torch.Tensor):
+                    tensor = arg
+                    break
+                if isinstance(arg, (list, tuple)):
+                    tensor = next((x for x in arg if isinstance(x, torch.Tensor)), None)
+                    if tensor is not None:
+                        break
+            capturing = False
+            if tensor is not None and tensor.is_cuda:
+                try:
+                    capturing = torch.cuda.is_current_stream_capturing()
+                except Exception:
+                    capturing = False
+            if capturing:
+                logger.error(
+                    "torch.distributed.%s called during CUDA graph capture: "
+                    "shape=%s dtype=%s device=%s group=%r\n%s",
+                    name,
+                    tuple(tensor.shape) if tensor is not None else None,
+                    tensor.dtype if tensor is not None else None,
+                    tensor.device if tensor is not None else None,
+                    kwargs.get("group", None),
+                    "".join(traceback.format_stack(limit=18)),
+                )
+            return original(*args, **kwargs)
+
+        setattr(torch.distributed, name, traced)
+
+    for fn_name in (
+        "all_reduce",
+        "broadcast",
+        "all_gather",
+        "all_gather_into_tensor",
+        "reduce_scatter",
+        "reduce_scatter_tensor",
+        "send",
+        "recv",
+        "isend",
+        "irecv",
+    ):
+        _wrap(fn_name)
 
 
 def set_custom_all_reduce(enable: bool):

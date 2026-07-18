@@ -139,9 +139,14 @@ if TYPE_CHECKING:
     VLLM_ROCM_USE_AITER_FP8BMM: bool = True
     VLLM_ROCM_USE_AITER_FP4BMM: bool = True
     VLLM_ROCM_USE_AITER_UNIFIED_ATTENTION: bool = False
+    VLLM_ROCM_USE_AITER_GATED_RMS_QUANT: bool = True
+    VLLM_ROCM_FUSED_SILU_QUANT_THROUGHPUT: bool = True
     VLLM_ROCM_USE_AITER_FUSION_SHARED_EXPERTS: bool = False
     VLLM_ROCM_USE_AITER_TRITON_GEMM: bool = True
     VLLM_ROCM_USE_SKINNY_GEMM: bool = True
+    VLLM_ROCM_MTP_FP8_LM_HEAD: bool = True
+    VLLM_ROCM_MTP_FP8_LM_HEAD_REFINE: bool = True
+    VLLM_ROCM_MTP_FP8_LM_HEAD_TOPK: int = 1
     VLLM_ROCM_FP8_PADDING: bool = True
     VLLM_ROCM_MOE_PADDING: bool = True
     VLLM_ROCM_SHUFFLE_KV_CACHE_LAYOUT: bool = False
@@ -232,6 +237,7 @@ if TYPE_CHECKING:
     VLLM_ROCM_QUICK_REDUCE_MAX_SIZE_BYTES_MB: int | None = None
     VLLM_ROCM_QUICK_REDUCE_MIN_SIZE_BYTES_MB: int | None = None
     VLLM_ROCM_QUICK_REDUCE_QUANTIZATION_MIN_SIZE_KB: int | None = None
+    VLLM_ROCM_RDNA4_W4A16_KERNEL: Literal["auto", "128x128", "legacy"] = "auto"
     VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT: int = 480
     VLLM_ENABLE_CUDAGRAPH_GC: bool = False
     VLLM_LOOPBACK_IP: str = ""
@@ -1256,6 +1262,18 @@ environment_variables: dict[str, Callable[[], Any]] = {
         os.getenv("VLLM_ROCM_USE_AITER_UNIFIED_ATTENTION", "False").lower()
         in ("true", "1")
     ),
+    # Fuse gated RMSNorm and FP8 group quantization on gfx12 when available.
+    "VLLM_ROCM_USE_AITER_GATED_RMS_QUANT": lambda: (
+        os.getenv("VLLM_ROCM_USE_AITER_GATED_RMS_QUANT", "True").lower()
+        in ("true", "1")
+    ),
+    # Use the packed large-token SiLU+FP8 quantization kernel. The C++
+    # dispatcher defaults this on only for validated gfx1201 devices; setting
+    # the variable explicitly still overrides the architecture default.
+    "VLLM_ROCM_FUSED_SILU_QUANT_THROUGHPUT": lambda: (
+        os.getenv("VLLM_ROCM_FUSED_SILU_QUANT_THROUGHPUT", "True").lower()
+        in ("true", "1")
+    ),
     # Whether to use aiter fusion shared experts ops.
     # By default is disabled.
     "VLLM_ROCM_USE_AITER_FUSION_SHARED_EXPERTS": lambda: (
@@ -1270,6 +1288,23 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # use rocm skinny gemms
     "VLLM_ROCM_USE_SKINNY_GEMM": lambda: (
         os.getenv("VLLM_ROCM_USE_SKINNY_GEMM", "True").lower() in ("true", "1")
+    ),
+    # Keep an auxiliary block-FP8 copy of Qwen3.5 MTP's shared BF16 lm_head
+    # for greedy draft-token selection on RDNA4. This halves the dominant
+    # per-draft weight traffic; the target model and embeddings stay BF16.
+    "VLLM_ROCM_MTP_FP8_LM_HEAD": lambda: (
+        os.getenv("VLLM_ROCM_MTP_FP8_LM_HEAD", "True").lower() in ("true", "1")
+    ),
+    # Shortlist approximate FP8 logits by balanced vocabulary partitions and
+    # re-score only the winners with the original BF16/FP16 head.
+    "VLLM_ROCM_MTP_FP8_LM_HEAD_REFINE": lambda: (
+        os.getenv("VLLM_ROCM_MTP_FP8_LM_HEAD_REFINE", "True").lower()
+        in ("true", "1")
+    ),
+    # Re-score this many FP8 shortlist entries with the original BF16 head.
+    # A value of one keeps the approximate FP8 argmax path.
+    "VLLM_ROCM_MTP_FP8_LM_HEAD_TOPK": lambda: max(
+        1, int(os.getenv("VLLM_ROCM_MTP_FP8_LM_HEAD_TOPK", "1"))
     ),
     # Pad the fp8 weights to 256 bytes for ROCm
     "VLLM_ROCM_FP8_PADDING": lambda: bool(int(os.getenv("VLLM_ROCM_FP8_PADDING", "1"))),
@@ -1316,6 +1351,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # QuickReduce. This does not affect QuickReduce eligibility.
     "VLLM_ROCM_QUICK_REDUCE_QUANTIZATION_MIN_SIZE_KB": lambda: maybe_convert_int(
         os.environ.get("VLLM_ROCM_QUICK_REDUCE_QUANTIZATION_MIN_SIZE_KB", None)
+    ),
+    # RDNA4 W4A16 GEMM dispatch mode. The C++ kernel reads the same variable
+    # directly; registering it here also keeps vLLM's unknown-env check quiet.
+    "VLLM_ROCM_RDNA4_W4A16_KERNEL": env_with_choices(
+        "VLLM_ROCM_RDNA4_W4A16_KERNEL",
+        "auto",
+        ["auto", "128x128", "legacy"],
     ),
     # Divisor for dynamic query scale factor calculation for FP8 KV Cache
     "Q_SCALE_CONSTANT": lambda: int(os.getenv("Q_SCALE_CONSTANT", "200")),

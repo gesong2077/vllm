@@ -24,9 +24,33 @@ void wvSplitKQ(const at::Tensor& in_a, const at::Tensor& in_b,
                const at::Tensor& scale_a, const at::Tensor& scale_b,
                const int64_t CuCount);
 
+void wvSplitKQBlock(const at::Tensor& in_a, const at::Tensor& in_b,
+                    const std::optional<at::Tensor>& in_bias,
+                    at::Tensor& out_c, const at::Tensor& scale_a,
+                    const at::Tensor& scale_b, const int64_t CuCount);
+
+void fp8_lm_head_refine(const at::Tensor& local_logits,
+                        const at::Tensor& hidden,
+                        const at::Tensor& weight,
+                        at::Tensor& candidate_indices,
+                        at::Tensor& candidate_logits, at::Tensor& out_values,
+                        at::Tensor& out_indices, const int64_t partitions);
+
 torch::Tensor gptq_gemm_rdna3(torch::Tensor a, torch::Tensor b_q_weight,
                               torch::Tensor b_qzeros, torch::Tensor b_scales,
                               torch::Tensor b_g_idx, bool use_v2_format);
+
+torch::Tensor gptq_gemm_rdna4(torch::Tensor a, torch::Tensor b_q_weight,
+                              torch::Tensor b_qzeros, torch::Tensor b_scales,
+                              torch::Tensor b_g_idx, bool use_v2_format);
+
+torch::Tensor gptq_gemm_rdna4_wmma(torch::Tensor a, torch::Tensor b_q_weight,
+                                   torch::Tensor b_qzeros,
+                                   torch::Tensor b_scales,
+                                   torch::Tensor b_g_idx, bool use_v2_format);
+torch::Tensor awq_gemm_rdna4(torch::Tensor a, torch::Tensor qweight,
+                             torch::Tensor scales, torch::Tensor qzeros);
+torch::Tensor awq_to_gptq_rdna4(torch::Tensor packed, bool is_qweight);
 
 torch::Tensor gptq_gemm_rdna3_wmma(torch::Tensor a, torch::Tensor b_q_weight,
                                    torch::Tensor b_qzeros,

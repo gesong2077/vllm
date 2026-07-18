@@ -8,6 +8,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 
+from vllm import envs
 from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphWrapper
 from vllm.config import (
     CUDAGraphMode,
@@ -1289,14 +1290,30 @@ class SpecDecodeBaseProposer:
                 ),
             )
 
-        # Note (matt): Never inherit the attention backend from base, because there are
-        # many opportunities for incompatibility, so we always independently autoselect
-        # unless explicitly specified in the speculative config.
+        # In general the draft model must independently select its attention
+        # backend because it can be incompatible with the target backend.  The
+        # The MTP draft attention path on gfx1201 is an exception we have
+        # validated end to end: letting it auto-select ROCM_ATTN makes
+        # short-query verification substantially slower than the tuned AITER
+        # unified-attention path.
+        draft_attention_backend = spec_cfg.attention_backend
+        if (
+            draft_attention_backend is None
+            and spec_cfg.method == "mtp"
+            and current_platform.is_rocm()
+            and envs.VLLM_ROCM_USE_AITER_UNIFIED_ATTENTION
+            and base.attention_config.backend
+            == AttentionBackendEnum.ROCM_AITER_UNIFIED_ATTN
+        ):
+            props = torch.cuda.get_device_properties(self.device)
+            if "gfx1201" in getattr(props, "gcnArchName", ""):
+                draft_attention_backend = base.attention_config.backend
+
         base = replace(
             base,
             attention_config=replace(
                 base.attention_config,
-                backend=spec_cfg.attention_backend,
+                backend=draft_attention_backend,
             ),
         )
 
@@ -1612,10 +1629,28 @@ class SpecDecodeBaseProposer:
                     f"{self.model.__class__.__name__} does not implement "
                     "get_top_tokens()."
                 )
-            logger.info(
-                "Using local argmax reduction for draft token generation "
-                "(communication: O(2*tp_size) vs O(vocab_size))."
-            )
+            # Warn if draft model has vocab remapping, which forces fallback
+            # to the full-logits path (negating the optimization).
+            if (
+                hasattr(self.model, "draft_id_to_target_id")
+                and self.model.draft_id_to_target_id is not None
+            ):
+                logger.warning(
+                    "use_local_argmax_reduction is enabled but draft model "
+                    "uses draft_id_to_target_id vocab remapping. The "
+                    "optimization will be bypassed (falling back to full "
+                    "logits gather + argmax)."
+                )
+            else:
+                prepare_local_argmax = getattr(
+                    self.model, "prepare_local_argmax", None
+                )
+                if prepare_local_argmax is not None:
+                    prepare_local_argmax()
+                logger.info(
+                    "Using local argmax reduction for draft token generation "
+                    "(communication: O(2*tp_size) vs O(vocab_size))."
+                )
 
     @torch.inference_mode()
     def dummy_run(

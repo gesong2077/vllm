@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-
+import os
+import traceback
 
 import torch
 from torch.distributed import ProcessGroup
@@ -24,6 +25,27 @@ from .aiter_custom_all_reduce import AiterCustomAllreduce
 from .base_device_communicator import DeviceCommunicatorBase
 
 logger = init_logger(__name__)
+
+
+def _trace_torch_dist_fallback(reason: str, tensor: torch.Tensor) -> None:
+    if os.environ.get("VLLM_TRACE_TORCH_DIST_FALLBACK", "0") != "1":
+        return
+    try:
+        capturing = torch.cuda.is_current_stream_capturing()
+    except Exception:
+        capturing = False
+    if not capturing:
+        return
+    stack = "".join(traceback.format_stack(limit=12))
+    logger.error(
+        "Torch distributed fallback during CUDA graph capture (%s): "
+        "shape=%s dtype=%s device=%s\n%s",
+        reason,
+        tuple(tensor.shape),
+        tensor.dtype,
+        tensor.device,
+        stack,
+    )
 
 
 class CudaCommunicator(DeviceCommunicatorBase):
@@ -114,21 +136,28 @@ class CudaCommunicator(DeviceCommunicatorBase):
 
         if use_custom_allreduce and self.aiter_ar_comm is None and self.world_size > 1:
             # Initialize a custom fast all-reduce implementation.
+            custom_ar_max_size = (
+                96 * 1024 * 1024
+                if current_platform.is_rocm() and current_platform.is_navi()
+                else 8 * 1024 * 1024
+            )
             self.ca_comm = CustomAllreduce(
                 group=self.cpu_group,
                 device=self.device,
+                max_size=custom_ar_max_size,
                 symm_mem_enabled=(
                     self.symm_mem_comm is not None and not self.symm_mem_comm.disabled
                 ),
             )
 
-        if use_custom_allreduce and self.world_size > 1 and current_platform.is_rocm():
-            # Initialize a custom quick all-reduce implementation for AMD.
-            # Quick reduce is designed as a complement to custom allreduce
-            # (vLLM's or AITER's), so it is initialized for either backend.
-            # Based on quickreduce (https://github.com/mk1-project/quickreduce).
-            # On ROCm, 'use_custom_allreduce==True' means it must currently be
-            # an MI300 series.
+        if (
+            current_platform.is_rocm()
+            and self.world_size > 1
+            and envs.VLLM_ROCM_QUICK_REDUCE_QUANTIZATION != "NONE"
+        ):
+            # QuickReduce has its own IPC buffers and can run independently of
+            # CustomAllreduce. This matters on RDNA4, where CustomAllreduce is
+            # disabled but the QuickReduce kernels are supported.
             self.qr_comm = QuickAllReduce(group=self.cpu_group, device=self.device)
 
         if self.world_size > 1:
@@ -324,6 +353,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
             return out
         pynccl_comm = self.pynccl_comm
         if pynccl_comm is None or pynccl_comm.disabled:
+            _trace_torch_dist_fallback("all_reduce:pynccl_unavailable", input_)
             out = input_.clone()
             torch.distributed.all_reduce(out, group=self.device_group)
             return out
@@ -334,38 +364,47 @@ class CudaCommunicator(DeviceCommunicatorBase):
             # this usually happens during testing.
             # when we run the model, allreduce only happens for the TP
             # group, where we always have either custom allreduce or pynccl.
+            _trace_torch_dist_fallback("all_reduce:pynccl_returned_none", input_)
             out = input_.clone()
             torch.distributed.all_reduce(out, group=self.device_group)
         return out
 
     def all_gather(self, input_: torch.Tensor, dim: int = -1) -> torch.Tensor:
-        # Route uniform dim-0 all-gathers through NVLS symmetric memory when
-        # enabled (mirrors reduce_scatter); otherwise fall back to the
-        # PyNccl/base-class all-gather. Sequence parallelism's
-        # gather-before-GEMM uses dim=0 with tp-aligned (uniform) shards.
+        """All-gather with the raw NCCL/RCCL communicator.
+
+        ``DeviceCommunicatorBase.all_gather`` uses
+        ``torch.distributed.all_gather_into_tensor``.  Besides adding Python
+        ProcessGroup overhead, that path is unsafe while a CUDA/HIP graph is
+        being captured: the ProcessGroup watchdog may query an event recorded
+        on the capture stream and abort with ``hipErrorCapturedEvent``.  The
+        raw communicator issues the collective directly on the current stream
+        and is graph-capturable, just like the all-reduce path above.
+        """
         if dim < 0:
             dim += input_.dim()
+
+        # Preserve the upstream NVLS symmetric-memory path for uniform dim-0
+        # gathers on platforms where it is enabled.
         if dim == 0 and should_nccl_symm_mem_ag_rs():
             return self._all_gather_symm_mem(input_.contiguous())
 
         pynccl_comm = self.pynccl_comm
         if pynccl_comm is None or pynccl_comm.disabled:
+            _trace_torch_dist_fallback("all_gather:pynccl_unavailable", input_)
             return super().all_gather(input_, dim)
 
-        # On ROCm, the base-class all_gather (all_gather_into_tensor) is faster
-        # than the manual pynccl + torch.empty + movedim + reshape path below,
-        # which adds a per-call output allocation and (for dim != 0) an extra
-        # copy on every step. This is on the hot path for TP forward passes, so
-        # keep ROCm on the base-class collective to avoid a decode regression.
-        if current_platform.is_rocm():
-            return super().all_gather(input_, dim)
-
-        input_size = input_.size()
-        output_size = (input_size[0] * self.world_size,) + input_size[1:]
+        # NCCL all-gather concatenates rank-local tensors along the leading
+        # dimension. Keep the input in its native layout and reshape the
+        # rank-major output afterwards. Moving ``dim`` before the collective
+        # would add a full tensor copy to every nonzero-dimension all-gather.
+        input_tensor = input_.contiguous()
+        input_size = input_tensor.size()
         output_tensor = torch.empty(
-            output_size, dtype=input_.dtype, device=input_.device
+            (input_size[0] * self.world_size,) + input_size[1:],
+            dtype=input_tensor.dtype,
+            device=input_tensor.device,
         )
-        pynccl_comm.all_gather(output_tensor, input_.contiguous())
+        pynccl_comm.all_gather(output_tensor, input_tensor)
         output_tensor = output_tensor.reshape((self.world_size,) + input_size)
         output_tensor = output_tensor.movedim(0, dim)
         return output_tensor.reshape(
@@ -564,6 +603,9 @@ class CudaCommunicator(DeviceCommunicatorBase):
         if self.aiter_ar_comm is not None:
             self.aiter_ar_comm.close()
             self.aiter_ar_comm = None
+        if self.qr_comm is not None:
+            self.qr_comm.close()
+            self.qr_comm = None
         if self.fi_ar_comm is not None:
             self.fi_ar_comm.destroy()
             self.fi_ar_comm = None

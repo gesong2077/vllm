@@ -397,7 +397,9 @@ class TritonW4A16LinearKernel(MPLinearKernel):
         self._transform_param(layer, self.w_q_name, repack_w_q)
         self._transform_param(layer, self.w_s_name, repack_w_s)
 
-        if self.w_zp_name is not None:
+        if not self.config.zero_points:
+            self.w_zp_name = None
+        elif self.w_zp_name is not None:
             zp = getattr(layer, self.w_zp_name, None)
             if zp is not None:
                 c = self.config

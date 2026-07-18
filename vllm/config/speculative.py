@@ -505,7 +505,8 @@ class SpeculativeConfig:
         if hf_config.model_type in ("qwen3_5", "qwen3_5_moe"):
             is_moe = hf_config.model_type == "qwen3_5_moe"
             hf_config.model_type = "qwen3_5_mtp"
-            n_predict = getattr(hf_config, "mtp_num_hidden_layers", None)
+            text_config = getattr(hf_config, "text_config", hf_config)
+            n_predict = getattr(text_config, "mtp_num_hidden_layers", None)
             hf_config.update(
                 {
                     "n_predict": n_predict,
@@ -1047,6 +1048,23 @@ class SpeculativeConfig:
                         self.target_parallel_config, self.draft_tensor_parallel_size
                     )
                 )
+
+                # Qwen3.5 MTP shares the target's very large vocab-parallel
+                # lm_head.  Gathering all logits once per speculative step is
+                # both costly and, on ROCm, can route through a ProcessGroup
+                # collective that is unsafe during graph capture.  Reduce only
+                # each rank's local maximum for greedy TP drafting instead.
+                if (
+                    self.draft_sample_method == "greedy"
+                    and self.draft_parallel_config.tensor_parallel_size > 1
+                    and self.draft_model_config.hf_config.model_type
+                    == "qwen3_5_mtp"
+                ):
+                    self.use_local_argmax_reduction = True
+                    logger.info(
+                        "Automatically enabled local argmax reduction for "
+                        "Qwen3.5 MTP tensor-parallel drafting."
+                    )
         return self
 
     def _validate_suffix_decoding(self):

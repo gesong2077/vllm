@@ -7,7 +7,11 @@ from typing import Any, ParamSpec, TypeVar
 from torch import fx as fx
 
 from vllm import envs
-from vllm._aiter_ops import check_aiter_fused_qk_rmsnorm, rocm_aiter_ops
+from vllm._aiter_ops import (
+    check_aiter_fused_qk_rmsnorm,
+    is_gfx12_aiter_gated_rms_quant_available,
+    rocm_aiter_ops,
+)
 from vllm.compilation.passes.utility.post_cleanup import PostCleanupPass
 from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.logger import init_logger
@@ -31,6 +35,11 @@ if rocm_aiter_ops.is_enabled():
 
 if current_platform.is_cuda_alike() or current_platform.is_xpu():
     from .fusion.sequence_parallelism import SequenceParallelismPass
+
+if is_gfx12_aiter_gated_rms_quant_available():
+    from .fusion.rocm_gfx12_aiter_gated_rms_quant_fusion import (
+        RocmGfx12AiterGatedRMSNormQuantFusionPass,
+    )
 
 if current_platform.is_cuda_alike():
     from .fusion.act_quant_fusion import ActivationQuantFusionPass
@@ -161,6 +170,10 @@ class PostGradPassManager(CustomGraphPass):  # type: ignore[misc]
                     self.passes += [AllReduceFusionPass(config)]
 
             if self.pass_config.fuse_norm_quant:
+                if is_gfx12_aiter_gated_rms_quant_available():
+                    self.passes += [
+                        RocmGfx12AiterGatedRMSNormQuantFusionPass(config),
+                    ]
                 if rocm_aiter_ops.is_enabled():
                     self.passes += [
                         RocmAiterRMSNormQuantFusionPass(config),

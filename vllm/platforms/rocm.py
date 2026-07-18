@@ -462,6 +462,7 @@ class RocmPlatform(Platform):
         "awq_marlin",  # will be overwritten with awq
         "gptq",
         "auto_gptq",
+        "inc",
         "fp8",
         "deepseek_v4_fp8",
         "compressed-tensors",
@@ -898,7 +899,9 @@ class RocmPlatform(Platform):
 
     @classmethod
     def use_custom_allreduce(cls) -> bool:
-        # We only enable custom allreduce for MI300 series
+        # CustomAllreduce's graph direct peer-read path is not cache coherent
+        # on gfx12 and can silently corrupt model output. Keep RDNA devices on
+        # RCCL/PyNCCL until a gfx12-specific implementation is available.
         return any(gfx in _GCN_ARCH for gfx in ["gfx94", "gfx95"])
 
     @classmethod

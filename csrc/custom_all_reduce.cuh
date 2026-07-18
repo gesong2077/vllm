@@ -533,7 +533,15 @@ class CustomAllreduce {
           "custom allreduce currently requires input length to be multiple "
           "of " +
           std::to_string(d));
-    if (block_limit > kMaxBlocks)
+    const char* env_threads = std::getenv("VLLM_CUSTOM_ALLREDUCE_THREADS");
+    if (env_threads != nullptr) threads = std::stoi(env_threads);
+    const char* env_blocks =
+        std::getenv("VLLM_CUSTOM_ALLREDUCE_BLOCK_LIMIT");
+    if (env_blocks != nullptr) block_limit = std::stoi(env_blocks);
+    if (threads != 128 && threads != 256 && threads != 512)
+      throw std::runtime_error(
+          "VLLM_CUSTOM_ALLREDUCE_THREADS must be 128, 256, or 512");
+    if (block_limit <= 0 || block_limit > kMaxBlocks)
       throw std::runtime_error("max supported block limit is " +
                                std::to_string(kMaxBlocks) + ". Got " +
                                std::to_string(block_limit));

@@ -46,6 +46,8 @@
 
 #if defined(__HIPCC__) && defined(__gfx1100__)
   #define __HIP__RDNA3__
+#elif defined(__HIPCC__) && (defined(__gfx1200__) || defined(__gfx1201__))
+  #define __HIP__RDNA4__
 #endif
 
 namespace vllm {
@@ -55,10 +57,10 @@ namespace gptq_rdna3_wmma {
 using vllm::gptq_rdna3::bf162_t;
 using vllm::gptq_rdna3::bf16_t;
 
-// Device code below uses RDNA3-only __builtin_amdgcn_wmma_* intrinsics;
-// non-RDNA3 device passes fall through to empty __global__ stubs at the
-// #else block at the end of this TU.
-#if defined(__HIP__RDNA3__) || !defined(__HIP_DEVICE_COMPILE__)
+// Device code below uses RDNA WMMA intrinsics; non-RDNA device passes fall
+// through to empty __global__ stubs at the #else block at the end of this TU.
+#if defined(__HIP__RDNA3__) || defined(__HIP__RDNA4__) || \
+    !defined(__HIP_DEVICE_COMPILE__)
 
 // PRECISE dequant variants live HERE, not in the shared qdq_4_rdna3.cuh
 // header. Reason: hipcc takes different register/scheduling decisions when
@@ -280,11 +282,13 @@ __host__ __device__ static inline int compute_wmma_k_split_mn(
   return compute_wmma_k_split(size_k);
 }
 
-#if defined(__HIP__RDNA3__) || !defined(__HIP_DEVICE_COMPILE__)
+#if defined(__HIP__RDNA3__) || defined(__HIP__RDNA4__) || \
+    !defined(__HIP_DEVICE_COMPILE__)
 
 // Native AMDGPU vector types expected by the WMMA built-ins.
 using v16fp16 = _Float16 __attribute__((ext_vector_type(16)));
 using v16bf16 = __bf16 __attribute__((ext_vector_type(16)));
+using bit16x8 = uint16_t __attribute__((__vector_size__(8 * sizeof(uint16_t))));
 using v8fp32 = float __attribute__((ext_vector_type(8)));
 
 __device__ __forceinline__ v8fp32 wmma_mma(v16fp16 a, v16fp16 b, v8fp32 c) {
@@ -301,14 +305,66 @@ template <typename T>
 struct WmmaNative;
 template <>
 struct WmmaNative<half> {
+#if defined(__HIP__RDNA4__)
+  using elem = uint16_t;
+  using v16 = bit16x8;
+  static constexpr int frag_elems = 8;
+  __device__ __forceinline__ static int k_offset(int lane_hi) {
+    return lane_hi * 8;
+  }
+  __device__ __forceinline__ static int m_index(int i, int lane_hi) {
+    return lane_hi * 8 + i;
+  }
+#else
   using elem = _Float16;
   using v16 = v16fp16;
+  static constexpr int frag_elems = 16;
+  __device__ __forceinline__ static int k_offset(int) {
+    return 0;
+  }
+  __device__ __forceinline__ static int m_index(int i, int lane_hi) {
+    return 2 * i + lane_hi;
+  }
+#endif
 };
 template <>
 struct WmmaNative<bf16_t> {
+#if defined(__HIP__RDNA4__)
+  using elem = uint16_t;
+  using v16 = bit16x8;
+  static constexpr int frag_elems = 8;
+  __device__ __forceinline__ static int k_offset(int lane_hi) {
+    return lane_hi * 8;
+  }
+  __device__ __forceinline__ static int m_index(int i, int lane_hi) {
+    return lane_hi * 8 + i;
+  }
+#else
   using elem = __bf16;
   using v16 = v16bf16;
+  static constexpr int frag_elems = 16;
+  __device__ __forceinline__ static int k_offset(int) {
+    return 0;
+  }
+  __device__ __forceinline__ static int m_index(int i, int lane_hi) {
+    return 2 * i + lane_hi;
+  }
+#endif
 };
+
+template <typename T>
+__device__ __forceinline__ v8fp32 wmma_mma_typed(
+    typename WmmaNative<T>::v16 a, typename WmmaNative<T>::v16 b, v8fp32 c) {
+#if defined(__HIP__RDNA4__)
+  if constexpr (std::is_same<T, half>::value) {
+    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, c);
+  } else {
+    return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a, b, c);
+  }
+#else
+  return wmma_mma(a, b, c);
+#endif
+}
 
 template <typename FROM, typename TO>
 __device__ __forceinline__ TO bitcast_elem(FROM x) {
@@ -334,7 +390,8 @@ __device__ __forceinline__ bf16_t tzero<bf16_t>() {
 #endif  // helpers guard (each __global__ below has its own guard so launch_*
         // host code remains visible to the parser on non-RDNA3 device passes)
 
-#if defined(__HIP__RDNA3__) || !defined(__HIP_DEVICE_COMPILE__)
+#if defined(__HIP__RDNA3__) || defined(__HIP__RDNA4__) || \
+    !defined(__HIP_DEVICE_COMPILE__)
 
 // ===========================================================================
 // WMMA kernel: 16M × 16N tile per block, 1 wave, full K traversal.
@@ -376,6 +433,7 @@ __global__ void gemm_q4_wmma_kernel_16x16_1w(
     const int groups, const int zero_offset, const int* __restrict__ b_q_perm) {
   using E = typename WmmaNative<T>::elem;
   using V16 = typename WmmaNative<T>::v16;
+  constexpr int FRAG_ELEMS = WmmaNative<T>::frag_elems;
 
   const int m_tile = blockIdx.y * 16;
   const int n_tile = blockIdx.x * 16;
@@ -384,6 +442,7 @@ __global__ void gemm_q4_wmma_kernel_16x16_1w(
   const int lane = threadIdx.x;   // 0..31
   const int lane_lo = lane & 15;  // row index within fragment
   const int lane_hi = lane >> 4;  // 0 or 1
+  const int k_frag_offset = WmmaNative<T>::k_offset(lane_hi);
 
   v8fp32 c_acc = {0, 0, 0, 0, 0, 0, 0, 0};
 
@@ -474,8 +533,8 @@ __global__ void gemm_q4_wmma_kernel_16x16_1w(
       if (b_q_perm) {
         // Permuted (act-order): scattered global reads, no vectorization.
   #pragma unroll
-        for (int i = 0; i < 16; i++) {
-          T v = a_row[b_q_perm[k_tile + i]];
+        for (int i = 0; i < FRAG_ELEMS; i++) {
+          T v = a_row[b_q_perm[k_tile + k_frag_offset + i]];
           a_frag[i] = bitcast_elem<T, E>(v);
         }
       } else {
@@ -487,12 +546,14 @@ __global__ void gemm_q4_wmma_kernel_16x16_1w(
         // Note: we memcpy into the whole vector (`&a_frag`) rather than
         // `&a_frag[0]`; ext_vector_type element addresses aren't reliably
         // valid C pointers across compiler versions.
-        static_assert(sizeof(a_frag) == 32, "V16 must be 32 bytes (16 × 2)");
-        __builtin_memcpy(&a_frag, a_row + k_tile, sizeof(a_frag));
+        static_assert(sizeof(a_frag) == FRAG_ELEMS * sizeof(E),
+                      "WMMA fragment size mismatch");
+        __builtin_memcpy(&a_frag, a_row + k_tile + k_frag_offset,
+                         sizeof(a_frag));
       }
     } else {
   #pragma unroll
-      for (int i = 0; i < 16; i++) a_frag[i] = (E)0;
+      for (int i = 0; i < FRAG_ELEMS; i++) a_frag[i] = (E)0;
     }
 
     // B fragment: lane t holds COLUMN n=lane_lo of the B tile (K-axis in
@@ -500,8 +561,8 @@ __global__ void gemm_q4_wmma_kernel_16x16_1w(
     // operand of a matrix multiply — K-axis aligns with A's K-axis (also
     // in slot), enabling per-lane inner products.
   #pragma unroll
-    for (int i = 0; i < 16; i++) {
-      b_frag[i] = bitcast_elem<T, E>(b_lds[i][lane_lo]);
+    for (int i = 0; i < FRAG_ELEMS; i++) {
+      b_frag[i] = bitcast_elem<T, E>(b_lds[i + k_frag_offset][lane_lo]);
     }
 
   #ifdef VLLM_WMMA_LAYOUT_DEBUG
@@ -519,7 +580,7 @@ __global__ void gemm_q4_wmma_kernel_16x16_1w(
       k_tile = size_k;  // exit loop on next check
     }
   #else
-    c_acc = wmma_mma(a_frag, b_frag, c_acc);
+    c_acc = wmma_mma_typed<T>(a_frag, b_frag, c_acc);
   #endif
 
     // No __syncthreads() needed before the next iter overwrites b_lds:
@@ -529,11 +590,8 @@ __global__ void gemm_q4_wmma_kernel_16x16_1w(
   }
 
   // ---- Store C ----
-  // Lane t holds column n=lane_lo of the output tile, 8 rows determined by
-  // slot i and lane_hi:
-  //   lane_hi == 0  →  rows 0, 2, 4, ..., 14   (even rows)
-  //   lane_hi == 1  →  rows 1, 3, 5, ..., 15   (odd rows)
-  // c_acc[i] corresponds to actual row m = 2*i + lane_hi at column lane_lo.
+  // Lane t holds column n=lane_lo of the output tile. gfx11 interleaves rows
+  // as 2*i+lane_hi; gfx12 stores the two 8-row halves as lane_hi*8+i.
   if (gridDim.z > 1) {
     // K-split path: 4 (or whatever the split factor is) K-segments per
     // output cell contend → atomic accumulation. Caller has zero-init'd c.
@@ -554,7 +612,7 @@ __global__ void gemm_q4_wmma_kernel_16x16_1w(
       float other_f = __shfl_xor(c_acc[i], 1);
       if (!is_even_lane) continue;
 
-      const int out_m = m_tile + 2 * i + lane_hi;
+      const int out_m = m_tile + WmmaNative<T>::m_index(i, lane_hi);
       if (out_m >= size_m || out_n_pair >= size_n) continue;
 
       T* dst = c + out_m * size_n + out_n_pair;
@@ -578,7 +636,7 @@ __global__ void gemm_q4_wmma_kernel_16x16_1w(
     if (out_n < size_n) {
   #pragma unroll
       for (int i = 0; i < 8; i++) {
-        const int out_m = m_tile + 2 * i + lane_hi;
+        const int out_m = m_tile + WmmaNative<T>::m_index(i, lane_hi);
         if (out_m < size_m) {
           T* dst = c + out_m * size_n + out_n;
           if constexpr (std::is_same<T, half>::value) {
@@ -618,7 +676,8 @@ void launch_gemm_q4_wmma_16x16_1w(const T* a, const uint32_t* b_q_weight,
       zero_offset, b_q_perm);
 }
 
-#if defined(__HIP__RDNA3__) || !defined(__HIP_DEVICE_COMPILE__)
+#if defined(__HIP__RDNA3__) || defined(__HIP__RDNA4__) || \
+    !defined(__HIP_DEVICE_COMPILE__)
 
 // ===========================================================================
 // 32x16_2w kernel: 2 waves per block, 32M × 16N tile, double-buffered LDS.
@@ -660,6 +719,7 @@ __global__ void gemm_q4_wmma_kernel_32x16_2w(
     const int groups, const int zero_offset, const int* __restrict__ b_q_perm) {
   using E = typename WmmaNative<T>::elem;
   using V16 = typename WmmaNative<T>::v16;
+  constexpr int FRAG_ELEMS = WmmaNative<T>::frag_elems;
 
   const int m_tile = blockIdx.y * 32;  // 32-row stride per block
   const int n_tile = blockIdx.x * 16;
@@ -670,6 +730,7 @@ __global__ void gemm_q4_wmma_kernel_32x16_2w(
   const int lane = tid & 31;
   const int lane_lo = lane & 15;
   const int lane_hi = lane >> 4;
+  const int k_frag_offset = WmmaNative<T>::k_offset(lane_hi);
 
   v8fp32 c_acc = {0, 0, 0, 0, 0, 0, 0, 0};
 
@@ -759,27 +820,30 @@ __global__ void gemm_q4_wmma_kernel_32x16_2w(
       const T* a_row = a + m_row * size_k;
       if (b_q_perm) {
   #pragma unroll
-        for (int i = 0; i < 16; i++) {
-          T v = a_row[b_q_perm[k_tile + i]];
+        for (int i = 0; i < FRAG_ELEMS; i++) {
+          T v = a_row[b_q_perm[k_tile + k_frag_offset + i]];
           a_frag[i] = bitcast_elem<T, E>(v);
         }
       } else {
-        static_assert(sizeof(a_frag) == 32, "V16 must be 32 bytes");
-        __builtin_memcpy(&a_frag, a_row + k_tile, sizeof(a_frag));
+        static_assert(sizeof(a_frag) == FRAG_ELEMS * sizeof(E),
+                      "WMMA fragment size mismatch");
+        __builtin_memcpy(&a_frag, a_row + k_tile + k_frag_offset,
+                         sizeof(a_frag));
       }
     } else {
   #pragma unroll
-      for (int i = 0; i < 16; i++) a_frag[i] = (E)0;
+      for (int i = 0; i < FRAG_ELEMS; i++) a_frag[i] = (E)0;
     }
 
     // Load B from current buffer (both waves read identical data).
   #pragma unroll
-    for (int i = 0; i < 16; i++) {
-      b_frag[i] = bitcast_elem<T, E>(b_lds[cur_buf][i][lane_lo]);
+    for (int i = 0; i < FRAG_ELEMS; i++) {
+      b_frag[i] = bitcast_elem<T, E>(
+          b_lds[cur_buf][i + k_frag_offset][lane_lo]);
     }
 
     // Each wave issues its own WMMA against its own a_frag + shared b_frag.
-    c_acc = wmma_mma(a_frag, b_frag, c_acc);
+    c_acc = wmma_mma_typed<T>(a_frag, b_frag, c_acc);
 
     // Sync ensures: (a) wave 0's dequant into next_buf has committed,
     // (b) both waves are done reading cur_buf — so next iter's overwrite
@@ -804,7 +868,7 @@ __global__ void gemm_q4_wmma_kernel_32x16_2w(
       float other_f = __shfl_xor(c_acc[i], 1);
       if (!is_even_lane) continue;
 
-      const int out_m = m_tile_wave + 2 * i + lane_hi;
+      const int out_m = m_tile_wave + WmmaNative<T>::m_index(i, lane_hi);
       if (out_m >= size_m || out_n_pair >= size_n) continue;
 
       T* dst = c + out_m * size_n + out_n_pair;
@@ -825,7 +889,7 @@ __global__ void gemm_q4_wmma_kernel_32x16_2w(
     if (out_n < size_n) {
   #pragma unroll
       for (int i = 0; i < 8; i++) {
-        const int out_m = m_tile_wave + 2 * i + lane_hi;
+        const int out_m = m_tile_wave + WmmaNative<T>::m_index(i, lane_hi);
         if (out_m < size_m) {
           T* dst = c + out_m * size_n + out_n;
           if constexpr (std::is_same<T, half>::value) {
@@ -880,7 +944,8 @@ void launch_gemm_q4_wmma_32x16_2w(const T* a, const uint32_t* b_q_weight,
       zero_offset, b_q_perm);
 }
 
-#if defined(__HIP__RDNA3__) || !defined(__HIP_DEVICE_COMPILE__)
+#if defined(__HIP__RDNA3__) || defined(__HIP__RDNA4__) || \
+    !defined(__HIP_DEVICE_COMPILE__)
 
 // ===========================================================================
 // 64x16_4w kernel: 4 waves per block, 64M × 16N tile, double-buffered LDS.
@@ -920,6 +985,7 @@ __global__ void gemm_q4_wmma_kernel_64x16_4w(
     const int groups, const int zero_offset, const int* __restrict__ b_q_perm) {
   using E = typename WmmaNative<T>::elem;
   using V16 = typename WmmaNative<T>::v16;
+  constexpr int FRAG_ELEMS = WmmaNative<T>::frag_elems;
 
   const int m_tile =
       blockIdx.y * 64;  // 64-row stride per block (4 waves × 16M)
@@ -931,6 +997,7 @@ __global__ void gemm_q4_wmma_kernel_64x16_4w(
   const int lane = tid & 31;
   const int lane_lo = lane & 15;
   const int lane_hi = lane >> 4;
+  const int k_frag_offset = WmmaNative<T>::k_offset(lane_hi);
 
   v8fp32 c_acc = {0, 0, 0, 0, 0, 0, 0, 0};
 
@@ -1021,28 +1088,31 @@ __global__ void gemm_q4_wmma_kernel_64x16_4w(
       const T* a_row = a + m_row * size_k;
       if (b_q_perm) {
   #pragma unroll
-        for (int i = 0; i < 16; i++) {
-          T v = a_row[b_q_perm[k_tile + i]];
+        for (int i = 0; i < FRAG_ELEMS; i++) {
+          T v = a_row[b_q_perm[k_tile + k_frag_offset + i]];
           a_frag[i] = bitcast_elem<T, E>(v);
         }
       } else {
-        static_assert(sizeof(a_frag) == 32, "V16 must be 32 bytes");
-        __builtin_memcpy(&a_frag, a_row + k_tile, sizeof(a_frag));
+        static_assert(sizeof(a_frag) == FRAG_ELEMS * sizeof(E),
+                      "WMMA fragment size mismatch");
+        __builtin_memcpy(&a_frag, a_row + k_tile + k_frag_offset,
+                         sizeof(a_frag));
       }
     } else {
   #pragma unroll
-      for (int i = 0; i < 16; i++) a_frag[i] = (E)0;
+      for (int i = 0; i < FRAG_ELEMS; i++) a_frag[i] = (E)0;
     }
 
     // Load B from current buffer (all 4 waves read identical data).
   #pragma unroll
-    for (int i = 0; i < 16; i++) {
-      b_frag[i] = bitcast_elem<T, E>(b_lds[cur_buf][i][lane_lo]);
+    for (int i = 0; i < FRAG_ELEMS; i++) {
+      b_frag[i] = bitcast_elem<T, E>(
+          b_lds[cur_buf][i + k_frag_offset][lane_lo]);
     }
 
     // Each wave issues its own WMMA against its own a_frag + shared b_frag.
     // 4 wmmas in flight per block per K-iter.
-    c_acc = wmma_mma(a_frag, b_frag, c_acc);
+    c_acc = wmma_mma_typed<T>(a_frag, b_frag, c_acc);
 
     __syncthreads();
     cur_buf = next_buf;
@@ -1060,7 +1130,7 @@ __global__ void gemm_q4_wmma_kernel_64x16_4w(
       float other_f = __shfl_xor(c_acc[i], 1);
       if (!is_even_lane) continue;
 
-      const int out_m = m_tile_wave + 2 * i + lane_hi;
+      const int out_m = m_tile_wave + WmmaNative<T>::m_index(i, lane_hi);
       if (out_m >= size_m || out_n_pair >= size_n) continue;
 
       T* dst = c + out_m * size_n + out_n_pair;
@@ -1081,7 +1151,7 @@ __global__ void gemm_q4_wmma_kernel_64x16_4w(
     if (out_n < size_n) {
   #pragma unroll
       for (int i = 0; i < 8; i++) {
-        const int out_m = m_tile_wave + 2 * i + lane_hi;
+        const int out_m = m_tile_wave + WmmaNative<T>::m_index(i, lane_hi);
         if (out_m < size_m) {
           T* dst = c + out_m * size_n + out_n;
           if constexpr (std::is_same<T, half>::value) {
@@ -1127,7 +1197,8 @@ void launch_gemm_q4_wmma_64x16_4w(const T* a, const uint32_t* b_q_weight,
       zero_offset, b_q_perm);
 }
 
-#if defined(__HIP__RDNA3__) || !defined(__HIP_DEVICE_COMPILE__)
+#if defined(__HIP__RDNA3__) || defined(__HIP__RDNA4__) || \
+    !defined(__HIP_DEVICE_COMPILE__)
 
 // ===========================================================================
 // 64x32_4w kernel: 4 waves per block, 64M × 32N tile, double-buffered LDS.
@@ -1161,6 +1232,7 @@ __global__ void gemm_q4_wmma_kernel_64x32_4w(
     const int groups, const int zero_offset, const int* __restrict__ b_q_perm) {
   using E = typename WmmaNative<T>::elem;
   using V16 = typename WmmaNative<T>::v16;
+  constexpr int FRAG_ELEMS = WmmaNative<T>::frag_elems;
 
   const int m_tile = blockIdx.y * 64;
   const int n_tile = blockIdx.x * 32;  // 32-col stride per block (was 16 in v3)
@@ -1171,6 +1243,7 @@ __global__ void gemm_q4_wmma_kernel_64x32_4w(
   const int lane = tid & 31;
   const int lane_lo = lane & 15;
   const int lane_hi = lane >> 4;
+  const int k_frag_offset = WmmaNative<T>::k_offset(lane_hi);
 
   // Two accumulators per wave: c_acc0 covers cols [n_tile..n_tile+15],
   // c_acc1 covers cols [n_tile+16..n_tile+31].
@@ -1266,29 +1339,33 @@ __global__ void gemm_q4_wmma_kernel_64x32_4w(
       const T* a_row = a + m_row * size_k;
       if (b_q_perm) {
   #pragma unroll
-        for (int i = 0; i < 16; i++) {
-          T v = a_row[b_q_perm[k_tile + i]];
+        for (int i = 0; i < FRAG_ELEMS; i++) {
+          T v = a_row[b_q_perm[k_tile + k_frag_offset + i]];
           a_frag[i] = bitcast_elem<T, E>(v);
         }
       } else {
-        static_assert(sizeof(a_frag) == 32, "V16 must be 32 bytes");
-        __builtin_memcpy(&a_frag, a_row + k_tile, sizeof(a_frag));
+        static_assert(sizeof(a_frag) == FRAG_ELEMS * sizeof(E),
+                      "WMMA fragment size mismatch");
+        __builtin_memcpy(&a_frag, a_row + k_tile + k_frag_offset,
+                         sizeof(a_frag));
       }
     } else {
   #pragma unroll
-      for (int i = 0; i < 16; i++) a_frag[i] = (E)0;
+      for (int i = 0; i < FRAG_ELEMS; i++) a_frag[i] = (E)0;
     }
 
     // Load B for cols [0..15] and cols [16..31]. Both halves of the 32N tile.
   #pragma unroll
-    for (int i = 0; i < 16; i++) {
-      b_frag0[i] = bitcast_elem<T, E>(b_lds[cur_buf][i][lane_lo]);
-      b_frag1[i] = bitcast_elem<T, E>(b_lds[cur_buf][i][lane_lo + 16]);
+    for (int i = 0; i < FRAG_ELEMS; i++) {
+      b_frag0[i] = bitcast_elem<T, E>(
+          b_lds[cur_buf][i + k_frag_offset][lane_lo]);
+      b_frag1[i] = bitcast_elem<T, E>(
+          b_lds[cur_buf][i + k_frag_offset][lane_lo + 16]);
     }
 
     // Two wmmas per wave per K-iter, sharing a_frag.
-    c_acc0 = wmma_mma(a_frag, b_frag0, c_acc0);
-    c_acc1 = wmma_mma(a_frag, b_frag1, c_acc1);
+    c_acc0 = wmma_mma_typed<T>(a_frag, b_frag0, c_acc0);
+    c_acc1 = wmma_mma_typed<T>(a_frag, b_frag1, c_acc1);
 
     __syncthreads();
     cur_buf = next_buf;
@@ -1310,7 +1387,7 @@ __global__ void gemm_q4_wmma_kernel_64x32_4w(
         float other_f = __shfl_xor(acc[i], 1);
         if (!is_even_lane) continue;
 
-        const int out_m = m_tile_wave + 2 * i + lane_hi;
+        const int out_m = m_tile_wave + WmmaNative<T>::m_index(i, lane_hi);
         if (out_m >= size_m || out_n_pair >= size_n) continue;
 
         T* dst = c + out_m * size_n + out_n_pair;
@@ -1330,7 +1407,7 @@ __global__ void gemm_q4_wmma_kernel_64x32_4w(
       if (out_n >= size_n) return;
   #pragma unroll
       for (int i = 0; i < 8; i++) {
-        const int out_m = m_tile_wave + 2 * i + lane_hi;
+        const int out_m = m_tile_wave + WmmaNative<T>::m_index(i, lane_hi);
         if (out_m < size_m) {
           T* dst = c + out_m * size_n + out_n;
           if constexpr (std::is_same<T, half>::value) {
@@ -1381,7 +1458,8 @@ void launch_gemm_q4_wmma_64x32_4w(const T* a, const uint32_t* b_q_weight,
       zero_offset, b_q_perm);
 }
 
-#if defined(__HIP__RDNA3__) || !defined(__HIP_DEVICE_COMPILE__)
+#if defined(__HIP__RDNA3__) || defined(__HIP__RDNA4__) || \
+    !defined(__HIP_DEVICE_COMPILE__)
 
 // ===========================================================================
 // 64x64_4w kernel: 4 waves per block, 64M × 64N tile, 4 wmmas per wave per
@@ -1415,6 +1493,7 @@ __global__ void gemm_q4_wmma_kernel_64x64_4w(
     const int groups, const int zero_offset, const int* __restrict__ b_q_perm) {
   using E = typename WmmaNative<T>::elem;
   using V16 = typename WmmaNative<T>::v16;
+  constexpr int FRAG_ELEMS = WmmaNative<T>::frag_elems;
 
   const int m_tile = blockIdx.y * 64;
   const int n_tile = blockIdx.x * 64;  // 64-col stride per block
@@ -1425,6 +1504,7 @@ __global__ void gemm_q4_wmma_kernel_64x64_4w(
   const int lane = tid & 31;
   const int lane_lo = lane & 15;
   const int lane_hi = lane >> 4;
+  const int k_frag_offset = WmmaNative<T>::k_offset(lane_hi);
 
   // Four accumulators per wave, each covering 16 N-cols.
   v8fp32 c_acc0 = {0, 0, 0, 0, 0, 0, 0, 0};
@@ -1512,33 +1592,36 @@ __global__ void gemm_q4_wmma_kernel_64x64_4w(
       const T* a_row = a + m_row * size_k;
       if (b_q_perm) {
   #pragma unroll
-        for (int i = 0; i < 16; i++) {
-          T v = a_row[b_q_perm[k_tile + i]];
+        for (int i = 0; i < FRAG_ELEMS; i++) {
+          T v = a_row[b_q_perm[k_tile + k_frag_offset + i]];
           a_frag[i] = bitcast_elem<T, E>(v);
         }
       } else {
-        static_assert(sizeof(a_frag) == 32, "V16 must be 32 bytes");
-        __builtin_memcpy(&a_frag, a_row + k_tile, sizeof(a_frag));
+        static_assert(sizeof(a_frag) == FRAG_ELEMS * sizeof(E),
+                      "WMMA fragment size mismatch");
+        __builtin_memcpy(&a_frag, a_row + k_tile + k_frag_offset,
+                         sizeof(a_frag));
       }
     } else {
   #pragma unroll
-      for (int i = 0; i < 16; i++) a_frag[i] = (E)0;
+      for (int i = 0; i < FRAG_ELEMS; i++) a_frag[i] = (E)0;
     }
 
     // Load B for all four 16-col halves.
   #pragma unroll
-    for (int i = 0; i < 16; i++) {
-      b_frag0[i] = bitcast_elem<T, E>(b_lds[cur_buf][i][lane_lo + 0]);
-      b_frag1[i] = bitcast_elem<T, E>(b_lds[cur_buf][i][lane_lo + 16]);
-      b_frag2[i] = bitcast_elem<T, E>(b_lds[cur_buf][i][lane_lo + 32]);
-      b_frag3[i] = bitcast_elem<T, E>(b_lds[cur_buf][i][lane_lo + 48]);
+    for (int i = 0; i < FRAG_ELEMS; i++) {
+      const int k = i + k_frag_offset;
+      b_frag0[i] = bitcast_elem<T, E>(b_lds[cur_buf][k][lane_lo + 0]);
+      b_frag1[i] = bitcast_elem<T, E>(b_lds[cur_buf][k][lane_lo + 16]);
+      b_frag2[i] = bitcast_elem<T, E>(b_lds[cur_buf][k][lane_lo + 32]);
+      b_frag3[i] = bitcast_elem<T, E>(b_lds[cur_buf][k][lane_lo + 48]);
     }
 
     // Four wmmas per wave per K-iter, sharing a_frag.
-    c_acc0 = wmma_mma(a_frag, b_frag0, c_acc0);
-    c_acc1 = wmma_mma(a_frag, b_frag1, c_acc1);
-    c_acc2 = wmma_mma(a_frag, b_frag2, c_acc2);
-    c_acc3 = wmma_mma(a_frag, b_frag3, c_acc3);
+    c_acc0 = wmma_mma_typed<T>(a_frag, b_frag0, c_acc0);
+    c_acc1 = wmma_mma_typed<T>(a_frag, b_frag1, c_acc1);
+    c_acc2 = wmma_mma_typed<T>(a_frag, b_frag2, c_acc2);
+    c_acc3 = wmma_mma_typed<T>(a_frag, b_frag3, c_acc3);
 
     __syncthreads();
     cur_buf = next_buf;
@@ -1555,7 +1638,7 @@ __global__ void gemm_q4_wmma_kernel_64x64_4w(
         float other_f = __shfl_xor(acc[i], 1);
         if (!is_even_lane) continue;
 
-        const int out_m = m_tile_wave + 2 * i + lane_hi;
+        const int out_m = m_tile_wave + WmmaNative<T>::m_index(i, lane_hi);
         if (out_m >= size_m || out_n_pair >= size_n) continue;
 
         T* dst = c + out_m * size_n + out_n_pair;
@@ -1575,7 +1658,7 @@ __global__ void gemm_q4_wmma_kernel_64x64_4w(
       if (out_n >= size_n) return;
   #pragma unroll
       for (int i = 0; i < 8; i++) {
-        const int out_m = m_tile_wave + 2 * i + lane_hi;
+        const int out_m = m_tile_wave + WmmaNative<T>::m_index(i, lane_hi);
         if (out_m < size_m) {
           T* dst = c + out_m * size_n + out_n;
           if constexpr (std::is_same<T, half>::value) {
@@ -1614,6 +1697,7 @@ __global__ void gemm_q4_wmma_kernel_128x64_k16(
     const int groups, const int zero_offset, const int* __restrict__ b_q_perm) {
   using E = typename WmmaNative<T>::elem;
   using V16 = typename WmmaNative<T>::v16;
+  constexpr int FRAG_ELEMS = WmmaNative<T>::frag_elems;
 
   const int m_tile = blockIdx.y * 128;  // 128-row M tile
   const int n_tile = blockIdx.x * 64;
@@ -1624,6 +1708,7 @@ __global__ void gemm_q4_wmma_kernel_128x64_k16(
   const int lane = tid & 31;
   const int lane_lo = lane & 15;
   const int lane_hi = lane >> 4;
+  const int k_frag_offset = WmmaNative<T>::k_offset(lane_hi);
 
   v8fp32 c_acc0 = {0, 0, 0, 0, 0, 0, 0, 0};
   v8fp32 c_acc1 = {0, 0, 0, 0, 0, 0, 0, 0};
@@ -1659,8 +1744,9 @@ __global__ void gemm_q4_wmma_kernel_128x64_k16(
     if (g != cached_g) {
       cached_g = g;
       const int qz_idx = g * (size_n / 8) + dq_an / 8;
-      const uint32_t zero_v = ((b_qzeros[qz_idx] >> ((dq_an & 7) * 4)) & 0xF) +
-                              (uint32_t)zero_offset;
+      const uint32_t zero_v =
+          ((b_qzeros[qz_idx] >> ((dq_an & 7) * 4)) & 0xF) +
+          (uint32_t)zero_offset;
       const T sc = b_scales[g * size_n + dq_an];
       if constexpr (std::is_same<T, half>::value)
         prep_zero_scale_fp16_precise(zero_v, sc, ch_z, ch_y);
@@ -1716,23 +1802,30 @@ __global__ void gemm_q4_wmma_kernel_128x64_k16(
     // to eliminate ~450 ISA instructions of dead code (6× icache bloat).
     V16 a_frag, b_frag0, b_frag1, b_frag2, b_frag3;
     if (a_row_ptr) {
-      __builtin_memcpy(&a_frag, a_row_ptr + k_tile, sizeof(a_frag));
+      static_assert(sizeof(a_frag) == FRAG_ELEMS * sizeof(E),
+                    "WMMA fragment size mismatch");
+      __builtin_memcpy(&a_frag, a_row_ptr + k_tile + k_frag_offset,
+                       sizeof(a_frag));
     } else {
   #pragma unroll
-      for (int i = 0; i < 16; i++) a_frag[i] = (E)0;
+      for (int i = 0; i < FRAG_ELEMS; i++) a_frag[i] = (E)0;
     }
 
-    // Vectorized LDS reads: 32 bytes (16 bf16) per b_frag → ds_load_b128 × 2.
-    static_assert(sizeof(V16) == 32, "V16 must be 32 bytes for memcpy");
-    __builtin_memcpy(&b_frag0, &b_lds[cur_buf][lane_lo + 0][0], 32);
-    __builtin_memcpy(&b_frag1, &b_lds[cur_buf][lane_lo + 16][0], 32);
-    __builtin_memcpy(&b_frag2, &b_lds[cur_buf][lane_lo + 32][0], 32);
-    __builtin_memcpy(&b_frag3, &b_lds[cur_buf][lane_lo + 48][0], 32);
+    // Vectorized LDS reads: RDNA3 reads 16 fp16/bf16 values; RDNA4 reads
+    // the lower or upper 8 values depending on lane_hi.
+    __builtin_memcpy(&b_frag0, &b_lds[cur_buf][lane_lo + 0][k_frag_offset],
+                     sizeof(b_frag0));
+    __builtin_memcpy(&b_frag1, &b_lds[cur_buf][lane_lo + 16][k_frag_offset],
+                     sizeof(b_frag1));
+    __builtin_memcpy(&b_frag2, &b_lds[cur_buf][lane_lo + 32][k_frag_offset],
+                     sizeof(b_frag2));
+    __builtin_memcpy(&b_frag3, &b_lds[cur_buf][lane_lo + 48][k_frag_offset],
+                     sizeof(b_frag3));
 
-    c_acc0 = wmma_mma(a_frag, b_frag0, c_acc0);
-    c_acc1 = wmma_mma(a_frag, b_frag1, c_acc1);
-    c_acc2 = wmma_mma(a_frag, b_frag2, c_acc2);
-    c_acc3 = wmma_mma(a_frag, b_frag3, c_acc3);
+    c_acc0 = wmma_mma_typed<T>(a_frag, b_frag0, c_acc0);
+    c_acc1 = wmma_mma_typed<T>(a_frag, b_frag1, c_acc1);
+    c_acc2 = wmma_mma_typed<T>(a_frag, b_frag2, c_acc2);
+    c_acc3 = wmma_mma_typed<T>(a_frag, b_frag3, c_acc3);
 
     __syncthreads();
     cur_buf = next_buf;
@@ -1749,7 +1842,7 @@ __global__ void gemm_q4_wmma_kernel_128x64_k16(
         float other_f = __shfl_xor(acc[i], 1);
         if (!is_even_lane) continue;
 
-        const int out_m = m_tile_wave + 2 * i + lane_hi;
+        const int out_m = m_tile_wave + WmmaNative<T>::m_index(i, lane_hi);
         if (out_m >= size_m || out_n_pair >= size_n) continue;
 
         T* dst = c + out_m * size_n + out_n_pair;
@@ -1769,7 +1862,7 @@ __global__ void gemm_q4_wmma_kernel_128x64_k16(
       if (out_n >= size_n) return;
   #pragma unroll
       for (int i = 0; i < 8; i++) {
-        const int out_m = m_tile_wave + 2 * i + lane_hi;
+        const int out_m = m_tile_wave + WmmaNative<T>::m_index(i, lane_hi);
         if (out_m < size_m) {
           T* dst = c + out_m * size_n + out_n;
           if constexpr (std::is_same<T, half>::value) {
@@ -1805,7 +1898,7 @@ __global__ void gemm_q4_wmma_kernel_128x64_k16(
 // Per iteration: 8 WMMAs (2 A-frags × 4 N-groups) vs V7's 4.
 // Requires K divisible by 32 and groupsize ≥ 32.
 // ===========================================================================
-template <typename T>
+template <typename T, int ExtraAccumulators = 0>
 __global__ void gemm_q4_wmma_kernel_128x64_k32(
     const T* __restrict__ a, const uint32_t* __restrict__ b_q,
     const uint32_t* __restrict__ b_qzeros, const T* __restrict__ b_scales,
@@ -1813,6 +1906,7 @@ __global__ void gemm_q4_wmma_kernel_128x64_k32(
     const int groups, const int zero_offset, const int* __restrict__ b_q_perm) {
   using E = typename WmmaNative<T>::elem;
   using V16 = typename WmmaNative<T>::v16;
+  constexpr int FRAG_ELEMS = WmmaNative<T>::frag_elems;
 
   const int m_tile = blockIdx.y * 128;
   const int n_tile = blockIdx.x * 64;
@@ -1823,11 +1917,16 @@ __global__ void gemm_q4_wmma_kernel_128x64_k32(
   const int lane = tid & 31;
   const int lane_lo = lane & 15;
   const int lane_hi = lane >> 4;
+  const int k_frag_offset = WmmaNative<T>::k_offset(lane_hi);
 
   v8fp32 c_acc0 = {0, 0, 0, 0, 0, 0, 0, 0};
   v8fp32 c_acc1 = {0, 0, 0, 0, 0, 0, 0, 0};
   v8fp32 c_acc2 = {0, 0, 0, 0, 0, 0, 0, 0};
   v8fp32 c_acc3 = {0, 0, 0, 0, 0, 0, 0, 0};
+  v8fp32 c_acc4 = {0, 0, 0, 0, 0, 0, 0, 0};
+  v8fp32 c_acc5 = {0, 0, 0, 0, 0, 0, 0, 0};
+  v8fp32 c_acc6 = {0, 0, 0, 0, 0, 0, 0, 0};
+  v8fp32 c_acc7 = {0, 0, 0, 0, 0, 0, 0, 0};
 
   const int groupsize = size_k / groups;
 
@@ -1858,8 +1957,9 @@ __global__ void gemm_q4_wmma_kernel_128x64_k32(
     if (g != cached_g) {
       cached_g = g;
       const int qz_idx = g * (size_n / 8) + dq_an / 8;
-      const uint32_t zero_v = ((b_qzeros[qz_idx] >> ((dq_an & 7) * 4)) & 0xF) +
-                              (uint32_t)zero_offset;
+      const uint32_t zero_v =
+          ((b_qzeros[qz_idx] >> ((dq_an & 7) * 4)) & 0xF) +
+          (uint32_t)zero_offset;
       const T sc = b_scales[g * size_n + dq_an];
       if constexpr (std::is_same<T, half>::value)
         prep_zero_scale_fp16_precise(zero_v, sc, ch_z, ch_y);
@@ -1914,40 +2014,83 @@ __global__ void gemm_q4_wmma_kernel_128x64_k32(
     V16 a_frag_lo, a_frag_hi;
     V16 b_frag0, b_frag1, b_frag2, b_frag3;
     if (a_row_ptr) {
-      __builtin_memcpy(&a_frag_lo, a_row_ptr + k_tile, sizeof(V16));
-      __builtin_memcpy(&a_frag_hi, a_row_ptr + k_tile + 16, sizeof(V16));
+      static_assert(sizeof(a_frag_lo) == FRAG_ELEMS * sizeof(E),
+                    "WMMA fragment size mismatch");
+      __builtin_memcpy(&a_frag_lo, a_row_ptr + k_tile + k_frag_offset,
+                       sizeof(a_frag_lo));
+      __builtin_memcpy(&a_frag_hi, a_row_ptr + k_tile + 16 + k_frag_offset,
+                       sizeof(a_frag_hi));
     } else {
   #pragma unroll
-      for (int i = 0; i < 16; i++) a_frag_lo[i] = (E)0;
+      for (int i = 0; i < FRAG_ELEMS; i++) a_frag_lo[i] = (E)0;
   #pragma unroll
-      for (int i = 0; i < 16; i++) a_frag_hi[i] = (E)0;
+      for (int i = 0; i < FRAG_ELEMS; i++) a_frag_hi[i] = (E)0;
     }
 
     // --- Lower K half [0:15]: 4 WMMAs ---
-    static_assert(sizeof(V16) == 32, "V16 must be 32 bytes for memcpy");
-    __builtin_memcpy(&b_frag0, &b_lds[cur_buf][lane_lo + 0][0], 32);
-    __builtin_memcpy(&b_frag1, &b_lds[cur_buf][lane_lo + 16][0], 32);
-    __builtin_memcpy(&b_frag2, &b_lds[cur_buf][lane_lo + 32][0], 32);
-    __builtin_memcpy(&b_frag3, &b_lds[cur_buf][lane_lo + 48][0], 32);
+    __builtin_memcpy(&b_frag0, &b_lds[cur_buf][lane_lo + 0][k_frag_offset],
+                     sizeof(b_frag0));
+    __builtin_memcpy(&b_frag1, &b_lds[cur_buf][lane_lo + 16][k_frag_offset],
+                     sizeof(b_frag1));
+    __builtin_memcpy(&b_frag2, &b_lds[cur_buf][lane_lo + 32][k_frag_offset],
+                     sizeof(b_frag2));
+    __builtin_memcpy(&b_frag3, &b_lds[cur_buf][lane_lo + 48][k_frag_offset],
+                     sizeof(b_frag3));
 
-    c_acc0 = wmma_mma(a_frag_lo, b_frag0, c_acc0);
-    c_acc1 = wmma_mma(a_frag_lo, b_frag1, c_acc1);
-    c_acc2 = wmma_mma(a_frag_lo, b_frag2, c_acc2);
-    c_acc3 = wmma_mma(a_frag_lo, b_frag3, c_acc3);
+    c_acc0 = wmma_mma_typed<T>(a_frag_lo, b_frag0, c_acc0);
+    c_acc1 = wmma_mma_typed<T>(a_frag_lo, b_frag1, c_acc1);
+    c_acc2 = wmma_mma_typed<T>(a_frag_lo, b_frag2, c_acc2);
+    c_acc3 = wmma_mma_typed<T>(a_frag_lo, b_frag3, c_acc3);
 
     // --- Upper K half [16:31]: 4 WMMAs ---
-    __builtin_memcpy(&b_frag0, &b_lds[cur_buf][lane_lo + 0][16], 32);
-    __builtin_memcpy(&b_frag1, &b_lds[cur_buf][lane_lo + 16][16], 32);
-    __builtin_memcpy(&b_frag2, &b_lds[cur_buf][lane_lo + 32][16], 32);
-    __builtin_memcpy(&b_frag3, &b_lds[cur_buf][lane_lo + 48][16], 32);
+    __builtin_memcpy(&b_frag0, &b_lds[cur_buf][lane_lo + 0][16 + k_frag_offset],
+                     sizeof(b_frag0));
+    __builtin_memcpy(&b_frag1,
+                     &b_lds[cur_buf][lane_lo + 16][16 + k_frag_offset],
+                     sizeof(b_frag1));
+    __builtin_memcpy(&b_frag2,
+                     &b_lds[cur_buf][lane_lo + 32][16 + k_frag_offset],
+                     sizeof(b_frag2));
+    __builtin_memcpy(&b_frag3,
+                     &b_lds[cur_buf][lane_lo + 48][16 + k_frag_offset],
+                     sizeof(b_frag3));
 
-    c_acc0 = wmma_mma(a_frag_hi, b_frag0, c_acc0);
-    c_acc1 = wmma_mma(a_frag_hi, b_frag1, c_acc1);
-    c_acc2 = wmma_mma(a_frag_hi, b_frag2, c_acc2);
-    c_acc3 = wmma_mma(a_frag_hi, b_frag3, c_acc3);
+    if constexpr (ExtraAccumulators >= 1) {
+      c_acc4 = wmma_mma_typed<T>(a_frag_hi, b_frag0, c_acc4);
+    } else {
+      c_acc0 = wmma_mma_typed<T>(a_frag_hi, b_frag0, c_acc0);
+    }
+    if constexpr (ExtraAccumulators >= 2) {
+      c_acc5 = wmma_mma_typed<T>(a_frag_hi, b_frag1, c_acc5);
+    } else {
+      c_acc1 = wmma_mma_typed<T>(a_frag_hi, b_frag1, c_acc1);
+    }
+    if constexpr (ExtraAccumulators >= 3) {
+      c_acc6 = wmma_mma_typed<T>(a_frag_hi, b_frag2, c_acc6);
+    } else {
+      c_acc2 = wmma_mma_typed<T>(a_frag_hi, b_frag2, c_acc2);
+    }
+    if constexpr (ExtraAccumulators >= 4) {
+      c_acc7 = wmma_mma_typed<T>(a_frag_hi, b_frag3, c_acc7);
+    } else {
+      c_acc3 = wmma_mma_typed<T>(a_frag_hi, b_frag3, c_acc3);
+    }
 
     __syncthreads();
     cur_buf = next_buf;
+  }
+
+  if constexpr (ExtraAccumulators >= 1) {
+    c_acc0 += c_acc4;
+  }
+  if constexpr (ExtraAccumulators >= 2) {
+    c_acc1 += c_acc5;
+  }
+  if constexpr (ExtraAccumulators >= 3) {
+    c_acc2 += c_acc6;
+  }
+  if constexpr (ExtraAccumulators >= 4) {
+    c_acc3 += c_acc7;
   }
 
   // ---- Store C ---- Same as V7.
@@ -1961,7 +2104,7 @@ __global__ void gemm_q4_wmma_kernel_128x64_k32(
         float other_f = __shfl_xor(acc[i], 1);
         if (!is_even_lane) continue;
 
-        const int out_m = m_tile_wave + 2 * i + lane_hi;
+        const int out_m = m_tile_wave + WmmaNative<T>::m_index(i, lane_hi);
         if (out_m >= size_m || out_n_pair >= size_n) continue;
 
         T* dst = c + out_m * size_n + out_n_pair;
@@ -1981,7 +2124,7 @@ __global__ void gemm_q4_wmma_kernel_128x64_k32(
       if (out_n >= size_n) return;
   #pragma unroll
       for (int i = 0; i < 8; i++) {
-        const int out_m = m_tile_wave + 2 * i + lane_hi;
+        const int out_m = m_tile_wave + WmmaNative<T>::m_index(i, lane_hi);
         if (out_m < size_m) {
           T* dst = c + out_m * size_n + out_n;
           if constexpr (std::is_same<T, half>::value) {
@@ -2014,7 +2157,7 @@ __global__ void gemm_q4_wmma_kernel_128x64_k16(const T*, const uint32_t*,
                                                const int, const int, const int,
                                                const int, const int,
                                                const int*) {}
-template <typename T>
+template <typename T, int ExtraAccumulators = 0>
 __global__ void gemm_q4_wmma_kernel_128x64_k32(const T*, const uint32_t*,
                                                const uint32_t*, const T*, T*,
                                                const int, const int, const int,
@@ -2027,7 +2170,8 @@ void launch_gemm_q4_wmma_64x64_4w(const T* a, const uint32_t* b_q_weight,
                                   const uint32_t* b_qzeros, const T* b_scales,
                                   const int* b_q_perm, T* c, int size_m,
                                   int size_n, int size_k, int groups,
-                                  int zero_offset, cudaStream_t stream) {
+                                  int zero_offset, cudaStream_t stream,
+                                  bool use_rdna4_ilp8 = false) {
   // Fall back to v4 when N < 64 (would waste 1+ waves on out-of-range cols).
   if (size_m < 64 || size_n < 64) {
     launch_gemm_q4_wmma_64x32_4w<T>(a, b_q_weight, b_qzeros, b_scales, b_q_perm,
@@ -2045,7 +2189,13 @@ void launch_gemm_q4_wmma_64x64_4w(const T* a, const uint32_t* b_q_weight,
     const int groupsize = size_k / groups;
     dim3 block(256);
     dim3 grid((size_n + 63) / 64, (size_m + 127) / 128, k_split);
-    if (size_k % 32 == 0 && groupsize >= 32 && (size_k / k_split) % 32 == 0) {
+    const bool can_use_k32 = size_k % 32 == 0 && groupsize >= 32 &&
+                             (size_k / k_split) % 32 == 0;
+    if (use_rdna4_ilp8 && size_m >= 1024 && can_use_k32) {
+      gemm_q4_wmma_kernel_128x64_k32<T, 4><<<grid, block, 0, stream>>>(
+          a, b_q_weight, b_qzeros, b_scales, c, size_m, size_n, size_k, groups,
+          zero_offset, b_q_perm);
+    } else if (can_use_k32) {
       gemm_q4_wmma_kernel_128x64_k32<T><<<grid, block, 0, stream>>>(
           a, b_q_weight, b_qzeros, b_scales, c, size_m, size_n, size_k, groups,
           zero_offset, b_q_perm);

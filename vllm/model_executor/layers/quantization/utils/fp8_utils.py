@@ -33,10 +33,17 @@ from vllm.utils.deep_gemm import (
     is_deep_gemm_e8m0_used,
     transform_sf_into_required_layout,
 )
-from vllm.utils.platform_utils import get_device_name_as_file_name
+from vllm.utils.platform_utils import get_device_name_as_file_name, num_compute_units
 from vllm.utils.torch_utils import direct_register_custom_op
 
 logger = init_logger(__name__)
+
+# Query AMD SMI once at import time. Calling get_device_name() from the GEMM
+# dispatcher itself introduces a TorchDynamo graph break for every FP8 linear.
+_IS_ROCM_R9700 = (
+    current_platform.is_rocm()
+    and current_platform.get_device_name().endswith("R9700")
+)
 
 
 def is_fp8(x: torch.dtype | torch.Tensor) -> bool:
@@ -76,6 +83,37 @@ direct_register_custom_op(
     _triton_per_token_group_quant_fp8_impl,
     fake_impl=_triton_per_token_group_quant_fp8_fake,
 )
+
+
+def _rocm_w8a8_block_fp8_skinny_impl(
+    A: torch.Tensor,
+    B: torch.Tensor,
+    out_dtype: torch.dtype,
+    As: torch.Tensor,
+    Bs: torch.Tensor,
+) -> torch.Tensor:
+    return ops.wvSplitKQBlock(B, A, out_dtype, As, Bs, num_compute_units())
+
+
+def _rocm_w8a8_block_fp8_skinny_fake(
+    A: torch.Tensor,
+    B: torch.Tensor,
+    out_dtype: torch.dtype,
+    As: torch.Tensor,
+    Bs: torch.Tensor,
+) -> torch.Tensor:
+    return A.new_empty((*A.shape[:-1], B.shape[0]), dtype=out_dtype)
+
+
+if current_platform.is_rocm():
+    # Keep the mutating C++ out-parameter op behind a functional custom-op
+    # boundary. This lets torch.compile and full CUDA graph capture treat the
+    # block-FP8 skinny GEMM as one tensor-producing operation.
+    direct_register_custom_op(
+        "rocm_w8a8_block_fp8_skinny",
+        _rocm_w8a8_block_fp8_skinny_impl,
+        fake_impl=_rocm_w8a8_block_fp8_skinny_fake,
+    )
 
 
 def input_to_float8(
@@ -934,6 +972,30 @@ def w8a8_triton_block_scaled_mm(
     N, K = B.shape
     assert triton.cdiv(N, block_n) == Bs.shape[0]
     assert triton.cdiv(K, block_k) == Bs.shape[1]
+
+    # On R9700, the native dot4 skinny kernel computes only the real activation
+    # rows and streams each Qwen3.5 TP=2 weight matrix once. The crossover for
+    # M=5..8 is shape-dependent: the large gate and attention-output matrices
+    # remain bandwidth-bound, while Triton wins earlier for the down/GDN
+    # projections. Keep the measured per-shape limits so extending speculative
+    # verification to 6-8 tokens does not regress any projection.
+    skinny_max_m = {
+        (17408, 5120): 8,
+        (5120, 8704): 4,
+        (8192, 5120): 4,
+        (7168, 5120): 6,
+        (5120, 3072): 8,
+    }.get((N, K), 0)
+    if (
+        M <= skinny_max_m
+        and A.ndim == 2
+        and block_n == 128
+        and block_k == 128
+        and _IS_ROCM_R9700
+    ):
+        return torch.ops.vllm.rocm_w8a8_block_fp8_skinny(
+            A, B, output_dtype, As, Bs
+        )
 
     C_shape = A.shape[:-1] + (N,)
     C = A.new_empty(C_shape, dtype=output_dtype)

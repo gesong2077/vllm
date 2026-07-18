@@ -24,6 +24,36 @@ from vllm.utils.torch_utils import is_torch_equal_or_newer
 logger = init_logger(__name__)
 
 
+def get_compilation_pass_source_hash() -> str:
+    """Hash compiler-pass sources that can rewrite a traced model graph."""
+    compilation_dir = os.path.dirname(__file__)
+    passes_dir = os.path.join(compilation_dir, "passes")
+    source_files = [
+        os.path.join(root, filename)
+        for root, _, filenames in os.walk(passes_dir)
+        for filename in filenames
+        if filename.endswith(".py")
+    ]
+    source_files.append(
+        os.path.join(os.path.dirname(compilation_dir), "_aiter_ops.py")
+    )
+
+    package_dir = os.path.dirname(compilation_dir)
+    hash_content: list[str] = []
+    for filepath in sorted(source_files):
+        # Cache keys should depend on package-relative identity and contents,
+        # not on the host/container mount point of the same vLLM checkout.
+        hash_content.append(os.path.relpath(filepath, package_dir))
+        try:
+            with open(filepath) as source_file:
+                hash_content.append(source_file.read())
+        except (OSError, UnicodeDecodeError):
+            hash_content.append("")
+    return safe_hash(
+        "\n".join(hash_content).encode(), usedforsecurity=False
+    ).hexdigest()
+
+
 class CompilerInterface:
     """
     The interface for a compiler that can be used by vLLM.
@@ -267,6 +297,7 @@ class InductorStandaloneAdaptor(CompilerInterface):
 
     def compute_hash(self, vllm_config: VllmConfig) -> str:
         factors = get_inductor_factors()
+        factors.append(get_compilation_pass_source_hash())
         hash_str: str = safe_hash(
             str(factors).encode(), usedforsecurity=False
         ).hexdigest()[:10]
@@ -455,6 +486,7 @@ class InductorAdaptor(CompilerInterface):
 
     def compute_hash(self, vllm_config: VllmConfig) -> str:
         factors = get_inductor_factors()
+        factors.append(get_compilation_pass_source_hash())
         hash_str: str = safe_hash(
             str(factors).encode(), usedforsecurity=False
         ).hexdigest()[:10]

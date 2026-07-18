@@ -75,8 +75,7 @@ class QuickAllReduce:
         Quick allreduce is designed as a complement to custom allreduce.
         Its initialization requires even stricter conditions.
 
-        Only the ROCm MI300 series is supported for quick allreduce at
-        this time.
+        ROCm MI300 and RDNA4 are supported for quick allreduce.
 
         Args:
             group: the process group to work on. If None, it will use the
@@ -90,7 +89,8 @@ class QuickAllReduce:
         self.disabled = True
         if not self._rocm_arch_available():
             logger.debug(
-                "Custom quick allreduce is only supported on ROCm MI300 series."
+                "Custom quick allreduce is only supported on ROCm MI300 and "
+                "RDNA4 series."
             )
             return
 
@@ -231,6 +231,13 @@ class QuickAllReduce:
 
         # VLLM_ROCM_QUICK_REDUCE_MAX_SIZE_BYTES_MB is specified in MB
         qr_max_size = envs.VLLM_ROCM_QUICK_REDUCE_MAX_SIZE_BYTES_MB
+        if qr_max_size is None and self._rocm_is_rdna4():
+            # On PCIe-connected RDNA4 TP=2, FP QuickReduce wins for decode-size
+            # tensors but loses to CustomAllreduce once activations grow into
+            # prefill sizes (for Qwen hidden=5120 the crossover is below 1 MiB).
+            # Cap the dispatch range so large prefills fall through to the
+            # faster Custom/PyNCCL backend and keep the IPC allocation small.
+            qr_max_size = 1
         if qr_max_size is not None:
             if qr_max_size < 1:
                 logger.info(
@@ -242,6 +249,14 @@ class QuickAllReduce:
             qr_max_size if qr_max_size is not None else ops.qr_max_size()
         )
         qr_min_size = self._get_qr_min_size(effective_qr_max_size)
+        if (
+            qr_min_size is None
+            and self._rocm_is_rdna4()
+            and self.qr_quant_level == QuickReduceRegime.FP
+        ):
+            # The generic table starts FP QuickReduce at 1 MiB, which excludes
+            # the decode tensors where RDNA4 actually benefits from it.
+            qr_min_size = 0
         self._ptr = ops.init_custom_qr(self.rank, self.world_size, qr_max_size)
         self.qr_max_size = effective_qr_max_size
         self.qr_min_size = qr_min_size
@@ -294,10 +309,18 @@ class QuickAllReduce:
         try:
             props = torch.cuda.get_device_properties(0)
             gcn_arch = getattr(props, "gcnArchName", "")
-            supported_archs = ["gfx94", "gfx95"]
+            supported_archs = ["gfx94", "gfx95", "gfx1200", "gfx1201"]
             return any(gfx in gcn_arch for gfx in supported_archs)
         except Exception as e:
             logger.warning("Failed to determine ROCm for quick allreduce: %s", e)
+            return False
+
+    @staticmethod
+    def _rocm_is_rdna4() -> bool:
+        try:
+            props = torch.cuda.get_device_properties(0)
+            return "gfx12" in getattr(props, "gcnArchName", "")
+        except Exception:
             return False
 
     def create_shared_buffer(self):

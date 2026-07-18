@@ -3,11 +3,12 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Compile-guard tests for the ROCm RDNA3 W4A16 kernels (dense + MoE).
 
-Verifies that the gfx1100 compilation and dispatch guards are hermetic:
-  - On gfx1100: all ops exist, dispatch selects RDNA3 kernels.
-  - On CDNA (gfx942/gfx950) or other non-gfx1100: ops must NOT exist,
-    dispatch must fall through to Triton/Marlin, and no RDNA3 code
-    path is reachable.
+Verifies that the gfx1100 RDNA3-specific compilation and dispatch guards are
+hermetic:
+  - On gfx1100: all RDNA3 ops exist, dispatch selects RDNA3 kernels.
+  - On CDNA (gfx942/gfx950) or other non-gfx1100: RDNA3 ops must NOT exist,
+    dispatch must fall through to Triton/Marlin or another arch-specific
+    kernel, and no RDNA3 code path is reachable.
 
 The negative (non-gfx1100) tests verify at three layers:
   1. Compile-level: on non-gfx1100 hardware, the RDNA3 ops are absent
@@ -47,9 +48,11 @@ not_gfx1100 = pytest.mark.skipif(
 )
 
 RDNA3_OPS = ["gptq_gemm_rdna3", "gptq_gemm_rdna3_wmma", "moe_gptq_gemm_rdna3"]
-RDNA3_CU_FILES = [
+RDNA_DENSE_CU_FILES = [
     "q_gemm_rdna3.cu",
     "q_gemm_rdna3_wmma.cu",
+]
+RDNA3_GFX1100_CU_FILES = [
     "moe_q_gemm_rdna3.cu",
 ]
 
@@ -209,33 +212,41 @@ def test_dense_kernel_rejects_on_non_gfx1100():
 
 @needs_source
 class TestCMakeGuards:
-    """Verify CMakeLists.txt only compiles RDNA3 .cu files for gfx1100."""
+    """Verify CMakeLists.txt keeps arch-specific ROCm W4A16 guards."""
 
     @staticmethod
     def _read_cmake():
         return _read_source_or_skip("CMakeLists.txt")
 
-    def test_rdna3_cu_files_inside_gfx1100_conditional(self):
-        """All RDNA3 .cu files must be listed inside the
-        ``if(VLLM_GPU_ARCHES MATCHES "gfx1100")`` block, not unconditionally.
-        """
+    def _assert_file_inside_block(self, cu_file: str, block_start: str):
         cmake = self._read_cmake()
-        for cu_file in RDNA3_CU_FILES:
-            assert cu_file in cmake, f"{cu_file} not found in CMakeLists.txt"
+        cu_path = f'"csrc/rocm/{cu_file}"'
+        assert cu_path in cmake, f"{cu_file} not found in CMakeLists.txt"
 
-            lines = cmake.splitlines()
-            in_gfx1100_block = False
-            for line in lines:
-                if 'VLLM_GPU_ARCHES MATCHES "gfx1100"' in line:
-                    in_gfx1100_block = True
-                if in_gfx1100_block and "endif()" in line:
-                    in_gfx1100_block = False
-                if cu_file in line:
-                    assert in_gfx1100_block, (
-                        f"{cu_file} is listed OUTSIDE the gfx1100 "
-                        f"conditional in CMakeLists.txt — CDNA builds "
-                        f"would compile RDNA3 code. Line: {line.strip()}"
-                    )
+        lines = cmake.splitlines()
+        in_block = False
+        for line in lines:
+            if block_start in line:
+                in_block = True
+            if in_block and "endif()" in line:
+                in_block = False
+            if cu_path in line:
+                assert in_block, (
+                    f"{cu_file} is listed outside {block_start} in "
+                    f"CMakeLists.txt. Line: {line.strip()}"
+                )
+
+    def test_dense_q_gemm_files_inside_rdna_w4a16_conditional(self):
+        """Dense q_gemm sources may compile for gfx1100 and gfx12xx only."""
+        for cu_file in RDNA_DENSE_CU_FILES:
+            self._assert_file_inside_block(
+                cu_file, "if(VLLM_ROCM_HAS_RDNA_W4A16)"
+            )
+
+    def test_moe_rdna3_file_inside_gfx1100_conditional(self):
+        """The RDNA3 MoE source remains gfx1100-only."""
+        for cu_file in RDNA3_GFX1100_CU_FILES:
+            self._assert_file_inside_block(cu_file, "if(VLLM_ROCM_HAS_GFX1100)")
 
     def test_compile_definition_only_for_gfx1100(self):
         """VLLM_ROCM_GFX1100 compile definition must be conditional."""
@@ -252,6 +263,23 @@ class TestCMakeGuards:
                     "VLLM_ROCM_GFX1100 compile definition is set outside "
                     "the VLLM_ROCM_HAS_GFX1100 conditional — CDNA builds "
                     f"would define it. Line: {line.strip()}"
+                )
+
+    def test_compile_definition_only_for_gfx12x(self):
+        """VLLM_ROCM_GFX12X compile definition must be conditional."""
+        cmake = self._read_cmake()
+        lines = cmake.splitlines()
+        in_gfx12x_block = False
+        for line in lines:
+            if "VLLM_ROCM_HAS_GFX12X)" in line:
+                in_gfx12x_block = True
+            if in_gfx12x_block and "endif()" in line:
+                in_gfx12x_block = False
+            if "VLLM_ROCM_GFX12X" in line and "target_compile_definitions" in line:
+                assert in_gfx12x_block, (
+                    "VLLM_ROCM_GFX12X compile definition is set outside "
+                    "the VLLM_ROCM_HAS_GFX12X conditional. "
+                    f"Line: {line.strip()}"
                 )
 
 

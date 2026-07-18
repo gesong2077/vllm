@@ -47,6 +47,12 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, rocm_ops) {
       "          Tensor scale_b, int CuCount) -> ()");
   rocm_ops.impl("wvSplitKQ", torch::kCUDA, &wvSplitKQ);
 
+  // wvSplitK for 128x128 block-scaled fp8
+  rocm_ops.def(
+      "wvSplitKQBlock(Tensor in_a, Tensor in_b, Tensor? in_bias, "
+      "Tensor! out_c, Tensor scale_a, Tensor scale_b, int CuCount) -> ()");
+  rocm_ops.impl("wvSplitKQBlock", torch::kCUDA, &wvSplitKQBlock);
+
 #ifdef VLLM_ROCM_GFX1100
   // W4A16 GPTQ kernels for AMD RDNA3 (gfx1100).
   rocm_ops.def(
@@ -67,6 +73,34 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, rocm_ops) {
       "int top_k, int block_size_m, bool mul_topk_weight, "
       "int output_topk) -> ()");
   rocm_ops.impl("moe_gptq_gemm_rdna3", torch::kCUDA, &moe_gptq_gemm_rdna3);
+#endif
+
+#ifdef VLLM_ROCM_GFX12X
+  // Refine approximate FP8 lm_head logits with exact BF16/FP16 candidate dots.
+  rocm_ops.def(
+      "fp8_lm_head_refine(Tensor local_logits, Tensor hidden, Tensor weight, "
+      "Tensor! candidate_indices, Tensor! candidate_logits, "
+      "Tensor! out_values, Tensor! out_indices, int partitions) -> ()");
+  rocm_ops.impl("fp8_lm_head_refine", torch::kCUDA, &fp8_lm_head_refine);
+
+  // W4A16 GPTQ dense kernel for AMD RDNA4 (gfx12xx).
+  rocm_ops.def(
+      "gptq_gemm_rdna4(Tensor a, Tensor b_q_weight, Tensor b_qzeros, "
+      "Tensor b_scales, Tensor b_g_idx, bool use_v2_format) -> Tensor");
+  rocm_ops.impl("gptq_gemm_rdna4", torch::kCUDA, &gptq_gemm_rdna4);
+
+  rocm_ops.def(
+      "gptq_gemm_rdna4_wmma(Tensor a, Tensor b_q_weight, Tensor b_qzeros, "
+      "Tensor b_scales, Tensor b_g_idx, bool use_v2_format) -> Tensor");
+  rocm_ops.impl("gptq_gemm_rdna4_wmma", torch::kCUDA, &gptq_gemm_rdna4_wmma);
+
+  rocm_ops.def(
+      "awq_gemm_rdna4(Tensor a, Tensor qweight, Tensor scales, Tensor qzeros) "
+      "-> Tensor");
+  rocm_ops.impl("awq_gemm_rdna4", torch::kCUDA, &awq_gemm_rdna4);
+
+  rocm_ops.def("awq_to_gptq_rdna4(Tensor packed, bool is_qweight) -> Tensor");
+  rocm_ops.impl("awq_to_gptq_rdna4", torch::kCUDA, &awq_to_gptq_rdna4);
 #endif
 
   // Custom attention op

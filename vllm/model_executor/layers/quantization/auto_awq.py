@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import os
 from typing import TYPE_CHECKING, Any, Union
 
 import torch
@@ -932,6 +933,39 @@ class AutoAWQLinearMethod(BaseAWQLinearMethod):
         layer.qweight = torch.nn.Parameter(layer.qweight.data, requires_grad=False)
         layer.qzeros = torch.nn.Parameter(layer.qzeros.data, requires_grad=False)
         layer.scales = torch.nn.Parameter(layer.scales.data, requires_grad=False)
+        layer._rdna4_awq_layout = "awq_native"
+        layer._rdna4_awq_out_features = layer.qweight.shape[1] * 8
+
+        if current_platform.is_rocm():
+            from vllm.platforms.rocm import on_gfx12x
+
+            has_repack_op = hasattr(torch.ops, "_rocm_C") and hasattr(
+                torch.ops._rocm_C, "awq_to_gptq_rdna4"
+            )
+            repack_enabled = (
+                on_gfx12x()
+                and has_repack_op
+                # Keeping only the GPTQ-canonical copy forces every large-M
+                # prefill through the W4 kernel and removes AWQ's faster
+                # dequantize+matmul path. Make this decode-focused tradeoff
+                # explicit until the canonical prefill kernel catches up.
+                and os.getenv("VLLM_ROCM_RDNA4_AWQ_REPACK", "0") == "1"
+                and os.getenv("VLLM_ROCM_RDNA4_W4A16_KERNEL", "auto") != "legacy"
+            )
+            temporary_bytes = layer.qweight.numel() * layer.qweight.element_size()
+            if repack_enabled and temporary_bytes <= 64 * 1024 * 1024:
+                layer.qweight = torch.nn.Parameter(
+                    ops.awq_to_gptq_rdna4(layer.qweight, True),
+                    requires_grad=False,
+                )
+                layer.qzeros = torch.nn.Parameter(
+                    ops.awq_to_gptq_rdna4(layer.qzeros, False),
+                    requires_grad=False,
+                )
+                layer._rdna4_awq_g_idx = torch.empty(
+                    0, dtype=torch.int32, device=layer.qweight.device
+                )
+                layer._rdna4_awq_layout = "gptq_canonical"
 
     def apply(
         self,
@@ -943,8 +977,76 @@ class AutoAWQLinearMethod(BaseAWQLinearMethod):
         scales = layer.scales
         qzeros = layer.qzeros
         pack_factor = self.quant_config.pack_factor
-        out_shape = x.shape[:-1] + (qweight.shape[-1] * pack_factor,)
+        out_features = getattr(
+            layer, "_rdna4_awq_out_features", qweight.shape[-1] * pack_factor
+        )
+        out_shape = x.shape[:-1] + (out_features,)
         reshaped_x = x.reshape(-1, x.shape[-1])
+
+        if getattr(layer, "_rdna4_awq_layout", None) == "gptq_canonical":
+            out = ops.gptq_gemm_rdna4(
+                reshaped_x,
+                qweight,
+                qzeros,
+                scales,
+                layer._rdna4_awq_g_idx,
+                True,
+            )
+            if bias is not None:
+                out.add_(bias)
+            return out.reshape(out_shape)
+
+        use_rdna4 = False
+        if current_platform.is_rocm():
+            from vllm.platforms.rocm import on_gfx12x
+
+            m, k = reshaped_x.shape
+            n = qweight.shape[1] * pack_factor
+            group_size = k // scales.shape[0]
+            use_rdna4 = (
+                on_gfx12x()
+                and hasattr(torch.ops, "_rocm_C")
+                and hasattr(torch.ops._rocm_C, "awq_gemm_rdna4")
+                and os.getenv("VLLM_ROCM_RDNA4_W4A16_KERNEL", "auto") != "legacy"
+                and reshaped_x.dtype in (torch.float16, torch.bfloat16)
+                and scales.dtype == reshaped_x.dtype
+                and m >= 128
+                and n >= 128
+                and n % 128 == 0
+                and k % 32 == 0
+                and group_size >= 32
+                and group_size % 32 == 0
+                and m < 256
+                and (m % 64 == 0 if m < 512 else m % 128 == 0)
+            )
+
+        if use_rdna4:
+            out = ops.awq_gemm_rdna4(reshaped_x, qweight, scales, qzeros)
+            if bias is not None:
+                out.add_(bias)
+            return out.reshape(out_shape)
+
+        if reshaped_x.dtype == torch.bfloat16:
+            # The legacy compiled AWQ kernels reinterpret activations and
+            # scales as fp16. Use dtype-aware Triton kernels for native-layout
+            # BF16 weights whenever the RDNA4 macro path is not selected.
+            from vllm.model_executor.layers.quantization.awq_triton import (
+                awq_dequantize_triton,
+                awq_gemm_triton,
+            )
+
+            if x.shape[:-1].numel() >= 256 or envs.VLLM_BATCH_INVARIANT:
+                out = torch.matmul(
+                    reshaped_x,
+                    awq_dequantize_triton(qweight, scales, qzeros),
+                )
+            else:
+                out = awq_gemm_triton(
+                    reshaped_x, qweight, scales, qzeros, pack_factor
+                )
+            if bias is not None:
+                out.add_(bias)
+            return out.reshape(out_shape)
 
         # num_tokens >= threshold
         FP16_MATMUL_HEURISTIC_CONDITION = x.shape[:-1].numel() >= 256

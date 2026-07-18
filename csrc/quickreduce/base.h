@@ -349,13 +349,21 @@ __quickreduce_device_inline__ int group_abs_max(int32x4_t atom) {
 
 __quickreduce_device_inline__ void set_sync_flag(uint32_t* flag_ptr,
                                                  uint32_t flag) {
+#if defined(__gfx1200__) || defined(__gfx1201__)
+  // RDNA4 peer writes can become visible after a following atomic flag unless
+  // they are explicitly flushed to system scope first.
+  __threadfence_system();
+#endif
   __atomic_store_n(flag_ptr, flag, __ATOMIC_RELEASE);
 }
 
 __quickreduce_device_inline__ void wait_sync_flag(uint32_t* flag_ptr,
                                                   uint32_t flag) {
-  while (__atomic_load_n(flag_ptr, __ATOMIC_RELAXED) != flag) {
+  while (__atomic_load_n(flag_ptr, __ATOMIC_ACQUIRE) != flag) {
   }
+#if defined(__gfx1200__) || defined(__gfx1201__)
+  __threadfence_system();
+#endif
 }
 
 }  // namespace quickreduce

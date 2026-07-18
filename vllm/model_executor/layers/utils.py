@@ -178,7 +178,11 @@ def rocm_unquantized_gemm_impl(
 
     if use_skinny:
         x_view = x.reshape(-1, x.size(-1))
-        if m > 8 and 0 < n <= 5:
+        # The extended N=6..8 templates are beneficial for large vocabulary
+        # projections (notably the TP-sharded Qwen lm_head), while hipBLASLt
+        # remains faster for smaller BF16 matrices such as mtp.fc. Preserve
+        # the existing N<=5 dispatch and gate the new range by output width.
+        if m > 8 and 0 < n <= 8 and (n <= 5 or m >= 32768):
             cu_count = num_compute_units()
             out = ops.wvSplitK(weight, x_view, cu_count, bias)
             return out.reshape(*x.shape[:-1], weight.shape[0])

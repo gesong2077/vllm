@@ -298,7 +298,11 @@ class ActivationQuantFusionPass(VllmFusionPatternMatcherPass):
         if silu_and_mul_nvfp4_quant_supported:
             self.register(SiluMulNvfp4QuantPattern())
 
-        if current_platform.is_cuda():
+        # The native per-block SiLU+mul+FP8 kernel is implemented by both the
+        # CUDA and ROCm extensions (and is already present in FUSED_OPS on
+        # every CUDA-like platform).  Restricting pattern registration to
+        # CUDA left the ROCm kernel unreachable from compiled model graphs.
+        if current_platform.is_cuda_alike():
             for (
                 quant_key,
                 is_scale_transposed,

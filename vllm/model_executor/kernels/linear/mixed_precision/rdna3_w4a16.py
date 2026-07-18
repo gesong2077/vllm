@@ -104,7 +104,10 @@ class RDNA3W4A16LinearKernel(MPLinearKernel):
         # Synthesize zero points if the checkpoint doesn't carry them.
         if not c.zero_points:
             self.w_zp_name = "qzeros"
-            groups = c.partition_weight_shape[0] // c.group_size
+            group_size = (
+                c.partition_weight_shape[0] if c.group_size == -1 else c.group_size
+            )
+            groups = c.partition_weight_shape[0] // group_size
             out_features = c.partition_weight_shape[1]
 
             if c.weight_type.has_bias():
@@ -167,6 +170,21 @@ class RDNA3W4A16LinearKernel(MPLinearKernel):
 
         self._transform_param(layer, self.w_q_name, transform_w_q)
         self._transform_param(layer, self.w_s_name, transform_w_s)
+
+        if c.zero_points:
+
+            def transform_w_zp(x):
+                assert isinstance(x, BasevLLMParameter)
+                # Compressed-tensors stores explicit zeros as [N/8, G],
+                # while GPTQ/ExLlama kernels consume [G, N/8]. Parameters
+                # already in canonical GPTQ layout are left unchanged.
+                permute_param_layout_(
+                    x, input_dim=0, output_dim=1, packed_dim=1
+                )
+                x.data = x.data.contiguous()
+                return x
+
+            self._transform_param(layer, self.w_zp_name, transform_w_zp)
 
     # ----- Forward --------------------------------------------------------
 

@@ -8,14 +8,20 @@ import torch
 from torch import nn
 
 from vllm._aiter_ops import rocm_aiter_ops
+from vllm import _custom_ops as ops
+from vllm import envs
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.distributed.parallel_state import get_pp_group
 from vllm.logger import init_logger
 from vllm.model_executor.layers.linear import ColumnParallelLinear
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
+from vllm.model_executor.layers.quantization.utils.fp8_utils import (
+    per_token_group_quant_fp8,
+)
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
+    UnquantizedEmbeddingMethod,
     VocabParallelEmbedding,
 )
 from vllm.model_executor.models.interfaces import LocalArgmaxMixin
@@ -32,6 +38,7 @@ from vllm.model_executor.models.qwen3_next import (
 from vllm.sequence import IntermediateTensors
 from vllm.transformers_utils.configs.qwen3_5 import Qwen3_5TextConfig
 from vllm.transformers_utils.configs.qwen3_5_moe import Qwen3_5MoeTextConfig
+from vllm.utils.deep_gemm import per_block_cast_to_fp8
 
 from .interfaces import (
     MultiModalEmbeddings,
@@ -241,6 +248,67 @@ class Qwen3_5MTP(LocalArgmaxMixin, nn.Module, SupportsMultiModal):
             self.lm_head = PPMissingLayer()
 
         self.logits_processor = LogitsProcessor(config.vocab_size)
+        self._fp8_local_argmax_enabled = False
+        self._fp8_local_argmax_cu_count = 0
+        self._fp8_local_argmax_refine_enabled = False
+        self._fp8_local_argmax_topk = 1
+
+    @torch.inference_mode()
+    def prepare_local_argmax(self) -> None:
+        """Build an RDNA4-only FP8 lm_head copy for greedy MTP drafting.
+
+        Qwen3.5's TP2 lm_head shard is roughly 1.27 GB in BF16 and is scanned
+        once for every draft token.  A 128x128 block-FP8 copy cuts that traffic
+        in half without changing the target model or token embeddings.
+        """
+        if not envs.VLLM_ROCM_MTP_FP8_LM_HEAD:
+            return
+        weight = getattr(self.lm_head, "weight", None)
+        bias = getattr(self.lm_head, "bias", None)
+        if not isinstance(weight, torch.Tensor) or not weight.is_cuda:
+            return
+        props = torch.cuda.get_device_properties(weight.device)
+        if "gfx1201" not in getattr(props, "gcnArchName", ""):
+            return
+        if (
+            weight.dtype not in (torch.float16, torch.bfloat16)
+            or weight.ndim != 2
+            or weight.shape[0] % 128 != 0
+            or weight.shape[1] % 128 != 0
+            or bias is not None
+            or self.lm_head.num_added_embeddings != 0
+            or not isinstance(
+                self.lm_head.quant_method, UnquantizedEmbeddingMethod
+            )
+        ):
+            return
+
+        weight_fp8, weight_scale = per_block_cast_to_fp8(
+            weight, [128, 128], use_ue8m0=False
+        )
+        self.register_buffer(
+            "_local_argmax_weight_fp8", weight_fp8, persistent=False
+        )
+        self.register_buffer(
+            "_local_argmax_weight_scale", weight_scale.float(), persistent=False
+        )
+        self._fp8_local_argmax_enabled = True
+        self._fp8_local_argmax_cu_count = props.multi_processor_count
+        rocm_ops = getattr(torch.ops, "_rocm_C", None)
+        self._fp8_local_argmax_refine_enabled = (
+            envs.VLLM_ROCM_MTP_FP8_LM_HEAD_REFINE
+            and rocm_ops is not None
+            and hasattr(rocm_ops, "fp8_lm_head_refine")
+        )
+        self._fp8_local_argmax_topk = min(
+            envs.VLLM_ROCM_MTP_FP8_LM_HEAD_TOPK, weight.shape[0]
+        )
+        torch.accelerator.empty_cache()
+        logger.info(
+            "Prepared block-FP8 Qwen3.5 MTP lm_head for local argmax "
+            "(shape=%s).",
+            tuple(weight.shape),
+        )
 
     def embed_input_ids(
         self,
@@ -288,6 +356,67 @@ class Qwen3_5MTP(LocalArgmaxMixin, nn.Module, SupportsMultiModal):
         spec_step_idx: int = 0,
     ) -> torch.Tensor | None:
         return self.logits_processor(self.lm_head, hidden_states)
+
+    def get_top_tokens(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        """Select greedy tokens without gathering every vocabulary logit."""
+        # The RDNA4 skinny block-FP8 kernel has specialized entry points for
+        # one through eight rows. Larger speculative batches must use the
+        # regular BF16 head instead of reaching its unsupported-N error path.
+        if self._fp8_local_argmax_enabled and hidden_states.shape[0] <= 8:
+            hidden_fp8, hidden_scale = per_token_group_quant_fp8(
+                hidden_states.contiguous(),
+                128,
+                column_major_scales=False,
+                use_ue8m0=False,
+            )
+            logits = ops.wvSplitKQBlock(
+                self._local_argmax_weight_fp8,
+                hidden_fp8,
+                self.lm_head.weight.dtype,
+                hidden_scale,
+                self._local_argmax_weight_scale,
+                self._fp8_local_argmax_cu_count,
+            )
+            if self._fp8_local_argmax_refine_enabled:
+                num_pad = self.lm_head.shard_indices.num_org_vocab_padding
+                if num_pad > 0:
+                    logits[..., -num_pad:] = -float("inf")
+                local_values, local_indices = ops.fp8_lm_head_refine(
+                    logits,
+                    hidden_states.contiguous(),
+                    self.lm_head.weight,
+                )
+                return self.logits_processor.get_top_tokens_from_local_candidates(
+                    self.lm_head,
+                    local_values.unsqueeze(-1),
+                    local_indices.unsqueeze(-1),
+                )
+            if self._fp8_local_argmax_topk == 1:
+                return self.logits_processor.get_top_tokens_from_local_logits(
+                    self.lm_head, logits
+                )
+
+            # FP8 is used only as a fast full-vocabulary shortlist. Re-score a
+            # handful of rows from the shared original head with FP32
+            # accumulation, then round to the original logits dtype before the
+            # TP argmax reduction. This recovers BF16 draft choices without
+            # scanning the 1.27-GB BF16 shard for every speculative token.
+            num_pad = self.lm_head.shard_indices.num_org_vocab_padding
+            if num_pad > 0:
+                logits[..., -num_pad:] = -float("inf")
+            candidate_indices = logits.topk(
+                self._fp8_local_argmax_topk, dim=-1, sorted=False
+            ).indices
+            candidate_weights = self.lm_head.weight[candidate_indices]
+            candidate_logits = (
+                candidate_weights.float()
+                * hidden_states.float().unsqueeze(-2)
+            ).sum(dim=-1)
+            candidate_logits = candidate_logits.to(self.lm_head.weight.dtype)
+            return self.logits_processor.get_top_tokens_from_local_candidates(
+                self.lm_head, candidate_logits, candidate_indices
+            )
+        return self.logits_processor.get_top_tokens(self.lm_head, hidden_states)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         def remap_weight_names(weights):

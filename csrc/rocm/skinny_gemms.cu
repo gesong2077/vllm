@@ -1315,6 +1315,24 @@ torch::Tensor wvSplitK(const at::Tensor& in_a, const at::Tensor& in_b,
       case 5:
         WVSPLIT_TILE(sYT, 5)
         break;
+      case 6:
+        if (use_wave32)
+          WVSPLIT_TILE_CFG(32, 16, sYT, 6)
+        else
+          WVSPLIT_TILE_CFG(64, 16, sYT, 6)
+        break;
+      case 7:
+        if (use_wave32)
+          WVSPLIT_TILE_CFG(32, 16, sYT, 7)
+        else
+          WVSPLIT_TILE_CFG(64, 16, sYT, 7)
+        break;
+      case 8:
+        if (use_wave32)
+          WVSPLIT_TILE_CFG(32, 16, sYT, 8)
+        else
+          WVSPLIT_TILE_CFG(64, 16, sYT, 8)
+        break;
       default:
         throw std::runtime_error(
             "Unsupported N value: " + std::to_string(M_in) + "," +
@@ -1880,7 +1898,7 @@ torch::Tensor wvSplitKrc(const at::Tensor& in_a, const at::Tensor& in_b,
 
 #if defined(__HIP__MI3XX__) || defined(__GFX12__)
 template <typename scalar_t, typename fp8_t, int THRDS, int YTILE, int WvPrGrp,
-          int A_CHUNK, int UNRL, int N>
+          int A_CHUNK, int UNRL, int N, bool BLOCK_SCALE = false>
 __global__ void __launch_bounds__(WvPrGrp* THRDS)
     wvSplitKQ_hf_sml_(const int K, const int Kap, const int Kbp, const int M,
                       const int Bx, const int By, const fp8_t* B,
@@ -1922,8 +1940,8 @@ __global__ void __launch_bounds__(WvPrGrp* THRDS)
 
   uint32_t m = (blockIdx.x * _WvPrGrp + (threadIdx.y % _WvPrGrp)) * YTILE;
 
-  float sA = *s_A;
-  float sB = *s_B;
+  float sA = BLOCK_SCALE ? 1.0f : *s_A;
+  float sB = BLOCK_SCALE ? 1.0f : *s_B;
 
   while (m < M) {
   #ifdef __GFX12__
@@ -1963,14 +1981,31 @@ __global__ void __launch_bounds__(WvPrGrp* THRDS)
   // Do the matrix multiplication in interleaved manner
   #pragma unroll
       for (uint32_t k2 = 0; k2 < UNRL; k2++) {
+        const uint32_t scale_k =
+            (k1 + k2 * THRDS * A_CHUNK + threadIdx.x * A_CHUNK) / 128;
+        const bool valid_scale = scale_k < (K / 128);
         for (uint32_t n = 0; n < N; n++) {
   #ifdef __GFX12__
           // gfx12: 4 x dot4 per A_CHUNK=16 bytes (4 FP8 per dot4)
           for (int y = 0; y < YTILE; ++y) {
+            if constexpr (BLOCK_SCALE) {
+              if (valid_scale) {
+                const int k_blocks = K / 128;
+                const float scale = s_A[n * k_blocks + scale_k] *
+                                    s_B[((m + y) / 128) * k_blocks + scale_k];
     #pragma unroll
-            for (int i = 0; i < A_CHUNK / 4; i++) {
-              sum[n][y] = __builtin_amdgcn_dot4_f32_fp8_fp8(
-                  bigA[n][k2].i[i], bigB[y][k2].i[i], sum[n][y]);
+                for (int i = 0; i < A_CHUNK / 4; i++) {
+                  const float dot = __builtin_amdgcn_dot4_f32_fp8_fp8(
+                      bigA[n][k2].i[i], bigB[y][k2].i[i], 0.0f);
+                  sum[n][y] += dot * scale;
+                }
+              }
+            } else {
+    #pragma unroll
+              for (int i = 0; i < A_CHUNK / 4; i++) {
+                sum[n][y] = __builtin_amdgcn_dot4_f32_fp8_fp8(
+                    bigA[n][k2].i[i], bigB[y][k2].i[i], sum[n][y]);
+              }
             }
           }
   #else
@@ -2062,7 +2097,7 @@ __global__ void __launch_bounds__(WvPrGrp* THRDS)
 }
 #else   // !defined(__HIP__MI3XX__) && !defined(__GFX12__)
 template <typename scalar_t, typename fp8_t, int THRDS, int YTILE, int WvPrGrp,
-          int A_CHUNK, int UNRL, int N>
+          int A_CHUNK, int UNRL, int N, bool BLOCK_SCALE = false>
 __global__ void wvSplitKQ_hf_sml_(const int K, const int Kap, const int Kbp,
                                   const int M, const int Bx, const int By,
                                   const fp8_t* B, const fp8_t* __restrict__ A,
@@ -2076,7 +2111,7 @@ __global__ void wvSplitKQ_hf_sml_(const int K, const int Kap, const int Kbp,
 
 #if defined(__HIP__MI3XX__) || defined(__GFX12__)
 template <typename scalar_t, typename fp8_t, int THRDS, int YTILE, int WvPrGrp,
-          int A_CHUNK, int UNRL, int N>
+          int A_CHUNK, int UNRL, int N, bool BLOCK_SCALE = false>
 __global__ void __launch_bounds__(WvPrGrp* THRDS)
     wvSplitKQ_hf_(const int K, const int Kap, const int Kbp, const int M,
                   const int Bx, const int By, const fp8_t* B,
@@ -2117,8 +2152,8 @@ __global__ void __launch_bounds__(WvPrGrp* THRDS)
 
   uint32_t m = (blockIdx.x * _WvPrGrp + (threadIdx.y % _WvPrGrp)) * YTILE;
 
-  float sA = *s_A;
-  float sB = *s_B;
+  float sA = BLOCK_SCALE ? 1.0f : *s_A;
+  float sB = BLOCK_SCALE ? 1.0f : *s_B;
 
   while (m < M) {
   #ifdef __GFX12__
@@ -2160,14 +2195,31 @@ __global__ void __launch_bounds__(WvPrGrp* THRDS)
   // Do the matrix multiplication in interleaved manner
   #pragma unroll
       for (uint32_t k2 = 0; k2 < UNRL; k2++) {
+        const uint32_t scale_k =
+            (k1 + k2 * THRDS * A_CHUNK + threadIdx.x * A_CHUNK) / 128;
+        const bool valid_scale = scale_k < (K / 128);
         for (uint32_t n = 0; n < N; n++) {
   #ifdef __GFX12__
           // gfx12: 4 x dot4 per A_CHUNK=16 bytes (4 FP8 per dot4)
           for (int y = 0; y < YTILE; ++y) {
+            if constexpr (BLOCK_SCALE) {
+              if (valid_scale) {
+                const int k_blocks = K / 128;
+                const float scale = s_A[n * k_blocks + scale_k] *
+                                    s_B[((m + y) / 128) * k_blocks + scale_k];
     #pragma unroll
-            for (int i = 0; i < A_CHUNK / 4; i++) {
-              sum[n][y] = __builtin_amdgcn_dot4_f32_fp8_fp8(
-                  bigA[n][k2].i[i], bigB[y][k2].i[i], sum[n][y]);
+                for (int i = 0; i < A_CHUNK / 4; i++) {
+                  const float dot = __builtin_amdgcn_dot4_f32_fp8_fp8(
+                      bigA[n][k2].i[i], bigB[y][k2].i[i], 0.0f);
+                  sum[n][y] += dot * scale;
+                }
+              }
+            } else {
+    #pragma unroll
+              for (int i = 0; i < A_CHUNK / 4; i++) {
+                sum[n][y] = __builtin_amdgcn_dot4_f32_fp8_fp8(
+                    bigA[n][k2].i[i], bigB[y][k2].i[i], sum[n][y]);
+              }
             }
           }
   #else
@@ -2259,7 +2311,7 @@ __global__ void __launch_bounds__(WvPrGrp* THRDS)
 }
 #else   // !defined(__HIP__MI3XX__) && !defined(__GFX12__)
 template <typename scalar_t, typename fp8_t, int THRDS, int YTILE, int WvPrGrp,
-          int A_CHUNK, int UNRL, int N>
+          int A_CHUNK, int UNRL, int N, bool BLOCK_SCALE = false>
 __global__ void wvSplitKQ_hf_(const int K, const int Kap, const int Kbp,
                               const int M, const int Bx, const int By,
                               const fp8_t* B, const fp8_t* __restrict__ A,
@@ -2271,10 +2323,11 @@ __global__ void wvSplitKQ_hf_(const int K, const int Kap, const int Kbp,
 }
 #endif  // defined(__HIP__MI3XX__) || defined(__GFX12__)
 
-void wvSplitKQ(const at::Tensor& in_b, const at::Tensor& in_a,
-               const std::optional<at::Tensor>& in_bias, at::Tensor& out_c,
-               const at::Tensor& scale_a, const at::Tensor& scale_b,
-               const int64_t CuCount) {
+template <bool BLOCK_SCALE>
+void wvSplitKQ_impl(const at::Tensor& in_b, const at::Tensor& in_a,
+                    const std::optional<at::Tensor>& in_bias,
+                    at::Tensor& out_c, const at::Tensor& scale_a,
+                    const at::Tensor& scale_b, const int64_t CuCount) {
   static c10::ScalarType kFp8Type = is_fp8_ocp()
                                         ? c10::ScalarType::Float8_e4m3fn
                                         : c10::ScalarType::Float8_e4m3fnuz;
@@ -2296,6 +2349,19 @@ void wvSplitKQ(const at::Tensor& in_b, const at::Tensor& in_a,
   TORCH_CHECK(in_a.dtype() == in_b.dtype() && in_a.dtype() == kFp8Type);
   TORCH_CHECK(out_c.dtype() == torch::kFloat16 ||
               out_c.dtype() == torch::kBFloat16);
+  if constexpr (BLOCK_SCALE) {
+    TORCH_CHECK(on_gfx12(),
+                "block-scaled wvSplitKQ is supported only on gfx12xx");
+    TORCH_CHECK(K_in % 128 == 0 && M_in % 128 == 0,
+                "block-scaled wvSplitKQ requires M and K divisible by 128");
+    TORCH_CHECK(scale_a.scalar_type() == torch::kFloat &&
+                    scale_b.scalar_type() == torch::kFloat &&
+                    scale_a.is_contiguous() && scale_b.is_contiguous(),
+                "block scales must be contiguous float32 tensors");
+    TORCH_CHECK(scale_a.numel() == N_in * (K_in / 128) &&
+                    scale_b.numel() == (M_in / 128) * (K_in / 128),
+                "invalid 128x128 block scale shapes");
+  }
 
   dim3 grid(CuCount);
   const at::cuda::OptionalCUDAGuard device_guard(device_of(in_a));
@@ -2308,12 +2374,13 @@ void wvSplitKQ(const at::Tensor& in_b, const at::Tensor& in_a,
     if ((Kap_in * N_in <= max_lds_len) && (M_in % _YTILEs == 0)) {             \
       int __wvPrGrp = min(_WvPrGrp, mindiv(M_in, CuCount * _YTILEs, 16));      \
       wvSplitKQ_hf_sml_<fptype, fp8_t, _THRDS, _YTILEs, _WvPrGrp, 16, _UNRLs,  \
-                        _N><<<grid, block, 0, stream>>>(                       \
+                        _N, BLOCK_SCALE><<<grid, block, 0, stream>>>(          \
           K_in, Kap_in, Kbp_in, M_in, Bx_in, By_in, b_ptr, a_ptr, bias_ptr,    \
           c_ptr, s_a, s_b, __wvPrGrp, CuCount);                                \
     } else {                                                                   \
       int __wvPrGrp = min(_WvPrGrp, mindiv(M_in, CuCount * _YTILEm, 16));      \
-      wvSplitKQ_hf_<fptype, fp8_t, _THRDS, _YTILEm, _WvPrGrp, 16, _UNRLm, _N>  \
+      wvSplitKQ_hf_<fptype, fp8_t, _THRDS, _YTILEm, _WvPrGrp, 16, _UNRLm, _N,  \
+                    BLOCK_SCALE>                                                \
           <<<grid, block, 0, stream>>>(K_in, Kap_in, Kbp_in, M_in, Bx_in,      \
                                        By_in, b_ptr, a_ptr, bias_ptr, c_ptr,   \
                                        s_a, s_b, __wvPrGrp, CuCount);          \
@@ -2350,6 +2417,18 @@ void wvSplitKQ(const at::Tensor& in_b, const at::Tensor& in_a,
         case 4:
           WVSPLITKQ(16, 2, 2, 1, 1, 4)
           break;
+        case 5:
+          WVSPLITKQ(16, 2, 2, 1, 1, 5)
+          break;
+        case 6:
+          WVSPLITKQ(16, 2, 2, 1, 1, 6)
+          break;
+        case 7:
+          WVSPLITKQ(16, 2, 2, 1, 1, 7)
+          break;
+        case 8:
+          WVSPLITKQ(16, 2, 2, 1, 1, 8)
+          break;
         default:
           throw std::runtime_error(
               "Unsupported N value: " + std::to_string(M_in) + "," +
@@ -2357,4 +2436,19 @@ void wvSplitKQ(const at::Tensor& in_b, const at::Tensor& in_a,
       }
     });
   });
+}
+
+void wvSplitKQ(const at::Tensor& in_b, const at::Tensor& in_a,
+               const std::optional<at::Tensor>& in_bias, at::Tensor& out_c,
+               const at::Tensor& scale_a, const at::Tensor& scale_b,
+               const int64_t CuCount) {
+  wvSplitKQ_impl<false>(in_b, in_a, in_bias, out_c, scale_a, scale_b,
+                        CuCount);
+}
+
+void wvSplitKQBlock(const at::Tensor& in_b, const at::Tensor& in_a,
+                    const std::optional<at::Tensor>& in_bias,
+                    at::Tensor& out_c, const at::Tensor& scale_a,
+                    const at::Tensor& scale_b, const int64_t CuCount) {
+  wvSplitKQ_impl<true>(in_b, in_a, in_bias, out_c, scale_a, scale_b, CuCount);
 }

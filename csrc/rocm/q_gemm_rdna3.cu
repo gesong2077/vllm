@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 //
-// W4A16 GPTQ kernel for RDNA3 (gfx1100 / RX 7900 XTX class), templated on the
-// activation dtype (half or __hip_bfloat16). Adapted from exllamav2's 4-bit
-// kernel (csrc/quantization/gptq/q_gemm.cu) with the following changes:
+// W4A16 GPTQ scalar/decode kernel for RDNA (gfx1100 and gfx12xx), templated
+// on the activation dtype (half or __hip_bfloat16). Adapted from exllamav2's
+// 4-bit kernel (csrc/quantization/gptq/q_gemm.cu) with the following changes:
 //
 //   1. Direct write to the T-typed output via packed CAS-loop on a 64-bit
 //      word (atomic_add_pk4_{f16,bf16}). gfx11 has no native
@@ -26,10 +26,10 @@
 //      with v_fma_f32. M_COUNT ∈ {1,2,4,8} is selected at launch
 //      based on size_m.
 //
-//   4. The bf16 dispatch with M >= 16 forwards to the WMMA kernel in
-//      q_gemm_rdna3_wmma.cu (separate translation unit) where
-//      v_wmma_f32_16x16x16_bf16_w32 wins. The fp16 path always stays
-//      scalar (the bit-trick dequant beats WMMA below M=64).
+//   4. Larger-M dispatch forwards to the WMMA kernel in
+//      q_gemm_rdna3_wmma.cu (separate translation unit). RDNA3 keeps its
+//      original bf16/fp16 thresholds; RDNA4 uses gfx12 WMMA for fp16/bf16
+//      whenever M >= 16 and the tile dimensions are compatible.
 
 #include <cstdint>
 #include <cstdio>
@@ -44,8 +44,9 @@
 
 #include "qdq_4_rdna3.cuh"
 
-#if defined(__HIPCC__) && defined(__gfx1100__)
-  #define __HIP__RDNA3__
+#if defined(__HIPCC__) && \
+    (defined(__gfx1100__) || defined(__gfx1200__) || defined(__gfx1201__))
+  #define __HIP__RDNA_W4A16__
 #endif
 
 namespace vllm {
@@ -66,10 +67,13 @@ namespace gptq_rdna3 {
 // fp32 dequant rewrite alone.
 #define BLOCK_KN_SIZE 256
 #define THREADS_X 256
+#define RDNA4_BF16_M1_K_BLOCK_DEFAULT 128
+#define RDNA4_BF16_M1_K_BLOCK_MEDIUM_N 96
 
-// Device code below is RDNA3-only; non-RDNA3 device passes fall through to
-// the empty __global__ stub at the #else below for symbol parity.
-#if defined(__HIP__RDNA3__) || !defined(__HIP_DEVICE_COMPILE__)
+// Device code below targets RDNA dense W4A16 (gfx1100 and gfx12xx); other
+// device passes fall through to the empty __global__ stub at the #else below
+// for symbol parity.
+#if defined(__HIP__RDNA_W4A16__) || !defined(__HIP_DEVICE_COMPILE__)
 
 // ---------------------------------------------------------------------------
 // Per-dtype helpers. We avoid heavy template metaprogramming and just provide
@@ -239,6 +243,129 @@ __forceinline__ __device__ void load4_zeros(const uint32_t* qzeros_row, int n,
   zeros[3] = (int)((d >> 12) & 0xF);
 }
 
+template <int K_BLOCK>
+__global__ void gemm_q4_bf16_m1_splitk_kernel(
+    const bf16_t* __restrict__ a,
+    const uint32_t* __restrict__ b_q_weight,
+    const uint32_t* __restrict__ b_qzeros,
+    const bf16_t* __restrict__ b_scales,
+    bf16_t* __restrict__ c,
+    const int size_n,
+    const int size_k,
+    const int groups,
+    const int zero_offset) {
+  const int t = threadIdx.x;
+  const int offset_n = blockIdx.x * THREADS_X * 4;
+  const int n = offset_n + t * 4;
+  if (n >= size_n) return;
+
+  typedef short __attribute__((ext_vector_type(2))) bf16x2_t;
+  constexpr uint32_t BF16_MAGIC = 0x43004300u;  // bf162(128, 128)
+  constexpr uint32_t BF16_ONES = 0x3F803F80u;   // bf162(1.0, 1.0)
+  union pack4 {
+    float f[4];
+    uint32_t u[4];
+  };
+
+  const int offset_k = blockIdx.z * K_BLOCK;
+  const int end_k = min(offset_k + K_BLOCK, size_k);
+  const int groupsize = size_k / groups;
+  int group = offset_k / groupsize;
+  int nextgroup = (group + 1) * groupsize;
+
+  int qk = offset_k / 8;
+  const uint32_t* b_ptr = b_q_weight + qk * size_n + n;
+
+  float z_b_f[4], y_b_f[4];
+  auto refresh_group = [&](int g) {
+    const uint32_t* qz_row = b_qzeros + g * (size_n / 8);
+    const bf16_t* sc_row = b_scales + g * size_n;
+    int zeros[4];
+    bf16_t scales[4];
+    load4_zeros(qz_row, n, zeros);
+    scales[0] = sc_row[n + 0];
+    scales[1] = sc_row[n + 1];
+    scales[2] = sc_row[n + 2];
+    scales[3] = sc_row[n + 3];
+  #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      prep_zero_scale_bf16_f32((uint32_t)(zeros[i] + zero_offset), scales[i],
+                               z_b_f[i], y_b_f[i]);
+    }
+  };
+
+  refresh_group(group);
+
+  float block_c[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+  for (int k = offset_k; k < end_k; k += 32) {
+    if (k == nextgroup) {
+      group++;
+      nextgroup += groupsize;
+      refresh_group(group);
+    }
+
+    int4 b_w[4];
+  #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      b_w[j] = *(const int4*)(b_ptr + j * size_n);
+    }
+    b_ptr += 4 * size_n;
+
+  #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const int a_off = k + 8 * j;
+      uint32_t w[4];
+      __builtin_memcpy(w, &b_w[j], sizeof(int4));
+
+      pack4 a_pack;
+      const uint32_t* a_words = reinterpret_cast<const uint32_t*>(a + a_off);
+      a_pack.u[0] = a_words[0];
+      a_pack.u[1] = a_words[1];
+      a_pack.u[2] = a_words[2];
+      a_pack.u[3] = a_words[3];
+
+      float sum_a = 0.0f;
+  #pragma unroll
+      for (int b = 0; b < 4; ++b) {
+        sum_a = __builtin_amdgcn_fdot2_f32_bf16(
+            *((bf16x2_t*)(&a_pack.f[b])), *((const bf16x2_t*)&BF16_ONES),
+            sum_a, /*clamp=*/false);
+      }
+
+  #pragma unroll 1
+      for (int col = 0; col < 4; ++col) {
+        pack4 q_pack;
+        const uint32_t qa = w[col];
+        q_pack.u[0] = ((qa >> 0) & 0x000F000Fu) | BF16_MAGIC;
+        q_pack.u[1] = ((qa >> 4) & 0x000F000Fu) | BF16_MAGIC;
+        q_pack.u[2] = ((qa >> 8) & 0x000F000Fu) | BF16_MAGIC;
+        q_pack.u[3] = ((qa >> 12) & 0x000F000Fu) | BF16_MAGIC;
+
+        float partial = 0.0f;
+  #pragma unroll
+        for (int b = 0; b < 4; ++b) {
+          partial = __builtin_amdgcn_fdot2_f32_bf16(
+              *((bf16x2_t*)(&a_pack.f[b])), *((bf16x2_t*)(&q_pack.f[b])),
+              partial, /*clamp=*/false);
+        }
+
+        block_c[col] =
+            __fmaf_rn(y_b_f[col], partial,
+                      __fmaf_rn(z_b_f[col], sum_a, block_c[col]));
+      }
+    }
+  }
+
+  bf162_t r01;
+  r01.x = __float2bfloat16(block_c[0]);
+  r01.y = __float2bfloat16(block_c[1]);
+  bf162_t r23;
+  r23.x = __float2bfloat16(block_c[2]);
+  r23.y = __float2bfloat16(block_c[3]);
+  atomic_add_pk4_bf16(c + n, r01, r23);
+}
+
 template <typename T>
 __forceinline__ __device__ void load4_scales(const T* scales_row, int n,
                                              T (&scales)[4]) {
@@ -252,7 +379,7 @@ __forceinline__ __device__ void load4_scales(const T* scales_row, int n,
 // Main kernel.
 // ---------------------------------------------------------------------------
 
-template <typename T, int M_COUNT>
+template <typename T, int M_COUNT, bool PRECISE_FP16 = false>
 __global__ void gemm_q4_kernel_rdna3(
     const T* __restrict__ a, const uint32_t* __restrict__ b_q_weight,
     const uint32_t* __restrict__ b_qzeros, const T* __restrict__ b_scales,
@@ -352,8 +479,19 @@ __global__ void gemm_q4_kernel_rdna3(
     if constexpr (std::is_same<T, half>::value) {
   #pragma unroll
       for (int i = 0; i < 4; ++i) {
-        prep_zero_scale_fp16((uint32_t)(zeros[i] + zero_offset), scales[i],
-                             z1z16_h[i], y1y16_h[i]);
+        if constexpr (PRECISE_FP16) {
+          union {
+            uint16_t u;
+            half h;
+          } zero_value;
+          zero_value.u =
+              (uint16_t)(0x6400u | (uint32_t)(zeros[i] + zero_offset));
+          z1z16_h[i][0] = __half2half2(zero_value.h);
+          y1y16_h[i][0] = __half2half2(scales[i]);
+        } else {
+          prep_zero_scale_fp16((uint32_t)(zeros[i] + zero_offset), scales[i],
+                               z1z16_h[i], y1y16_h[i]);
+        }
       }
     } else {
   #pragma unroll
@@ -409,10 +547,37 @@ __global__ void gemm_q4_kernel_rdna3(
 
       if constexpr (std::is_same<T, half>::value) {
         half2 dq[4][4];
-        dequant_4bit_8_fp16((uint32_t)b_w[j].x, dq[0], z1z16_h[0], y1y16_h[0]);
-        dequant_4bit_8_fp16((uint32_t)b_w[j].y, dq[1], z1z16_h[1], y1y16_h[1]);
-        dequant_4bit_8_fp16((uint32_t)b_w[j].z, dq[2], z1z16_h[2], y1y16_h[2]);
-        dequant_4bit_8_fp16((uint32_t)b_w[j].w, dq[3], z1z16_h[3], y1y16_h[3]);
+        if constexpr (PRECISE_FP16) {
+          constexpr uint32_t magic = 0x64006400u;
+          const uint32_t packed[4] = {(uint32_t)b_w[j].x, (uint32_t)b_w[j].y,
+                                      (uint32_t)b_w[j].z, (uint32_t)b_w[j].w};
+  #pragma unroll
+          for (int column = 0; column < 4; ++column) {
+            union Pair {
+              uint32_t u;
+              half2 h;
+            } q[4];
+            q[0].u = ((packed[column] >> 0) & 0x000f000fu) | magic;
+            q[1].u = ((packed[column] >> 4) & 0x000f000fu) | magic;
+            q[2].u = ((packed[column] >> 8) & 0x000f000fu) | magic;
+            q[3].u = ((packed[column] >> 12) & 0x000f000fu) | magic;
+  #pragma unroll
+            for (int pair = 0; pair < 4; ++pair) {
+              dq[column][pair] = __hmul2(
+                  __hsub2(q[pair].h, z1z16_h[column][0]),
+                  y1y16_h[column][0]);
+            }
+          }
+        } else {
+          dequant_4bit_8_fp16((uint32_t)b_w[j].x, dq[0], z1z16_h[0],
+                               y1y16_h[0]);
+          dequant_4bit_8_fp16((uint32_t)b_w[j].y, dq[1], z1z16_h[1],
+                               y1y16_h[1]);
+          dequant_4bit_8_fp16((uint32_t)b_w[j].z, dq[2], z1z16_h[2],
+                               y1y16_h[2]);
+          dequant_4bit_8_fp16((uint32_t)b_w[j].w, dq[3], z1z16_h[3],
+                               y1y16_h[3]);
+        }
 
   #pragma unroll
         for (int m = 0; m < M_COUNT; ++m) {
@@ -618,21 +783,21 @@ __global__ void gemm_q4_kernel_rdna3(
   }
 }
 
-#else  // non-RDNA3 device pass: empty __global__ for symbol parity.
+#else  // non-RDNA dense W4A16 device pass: empty __global__ for symbol parity.
 
-template <typename T, int M_COUNT>
+template <typename T, int M_COUNT, bool PRECISE_FP16 = false>
 __global__ void gemm_q4_kernel_rdna3(const T*, const uint32_t*, const uint32_t*,
                                      const T*, T*, const int, const int,
                                      const int, const int, const int,
                                      const int*) {}
 
-#endif  // __HIP__RDNA3__ || !__HIP_DEVICE_COMPILE__
+#endif  // __HIP__RDNA_W4A16__ || !__HIP_DEVICE_COMPILE__
 
 // ---------------------------------------------------------------------------
 // Launcher.
 // ---------------------------------------------------------------------------
 
-template <typename T, int M_COUNT>
+template <typename T, int M_COUNT, bool PRECISE_FP16 = false>
 void launch_gemm_q4_for_mcount(const T* a, const uint32_t* b_q_weight,
                                const uint32_t* b_qzeros, const T* b_scales,
                                const int* b_q_perm, T* c, int size_m,
@@ -643,7 +808,7 @@ void launch_gemm_q4_for_mcount(const T* a, const uint32_t* b_q_weight,
             (size_m + M_COUNT - 1) / M_COUNT,
             (size_k + BLOCK_KN_SIZE - 1) / BLOCK_KN_SIZE);
 
-  gemm_q4_kernel_rdna3<T, M_COUNT><<<grid, block, 0, stream>>>(
+  gemm_q4_kernel_rdna3<T, M_COUNT, PRECISE_FP16><<<grid, block, 0, stream>>>(
       a, b_q_weight, b_qzeros, b_scales, c, size_m, size_n, size_k, groups,
       zero_offset, b_q_perm);
 }
@@ -667,6 +832,15 @@ void launch_gemm_q4(const T* a, const uint32_t* b_q_weight,
                     cudaStream_t stream) {
   const int zero_offset = use_v2_format ? 0 : 1;
 
+  if constexpr (std::is_same<T, half>::value) {
+    if (size_m >= 15) {
+      launch_gemm_q4_for_mcount<T, 8, true>(
+          a, b_q_weight, b_qzeros, b_scales, b_q_perm, c, size_m, size_n,
+          size_k, groups, zero_offset, stream);
+      return;
+    }
+  }
+
   if (size_m == 1) {
     launch_gemm_q4_for_mcount<T, 1>(a, b_q_weight, b_qzeros, b_scales, b_q_perm,
                                     c, size_m, size_n, size_k, groups,
@@ -687,6 +861,34 @@ void launch_gemm_q4(const T* a, const uint32_t* b_q_weight,
                                     c, size_m, size_n, size_k, groups,
                                     zero_offset, stream);
   }
+}
+
+template <int K_BLOCK>
+void launch_gemm_q4_bf16_m1_splitk(const bf16_t* a,
+                                   const uint32_t* b_q_weight,
+                                   const uint32_t* b_qzeros,
+                                   const bf16_t* b_scales,
+                                   bf16_t* c,
+                                   int size_n,
+                                   int size_k,
+                                   int groups,
+                                   bool use_v2_format,
+                                   cudaStream_t stream) {
+  const int zero_offset = use_v2_format ? 0 : 1;
+  dim3 block(THREADS_X);
+  dim3 grid((size_n + THREADS_X * 4 - 1) / (THREADS_X * 4), 1,
+            (size_k + K_BLOCK - 1) / K_BLOCK);
+  gemm_q4_bf16_m1_splitk_kernel<K_BLOCK><<<grid, block, 0, stream>>>(
+      a, b_q_weight, b_qzeros, b_scales, c, size_n, size_k, groups,
+      zero_offset);
+}
+
+inline bool use_medium_n_m1_splitk(int size_n, int size_k, int groupsize) {
+  // Qwen3.6 TP=2 decode has several medium-width fused projections
+  // (QKV/QKVZ/O) where a little more split-K parallelism wins on gfx1201,
+  // while gate_up/down and small KV-only shapes prefer the group-aligned 128.
+  return groupsize == 128 && size_k <= 5120 && size_n >= 4096 &&
+         size_n <= 8192;
 }
 
 }  // namespace gptq_rdna3
@@ -711,18 +913,18 @@ torch::Tensor gptq_gemm_rdna3_wmma(torch::Tensor a, torch::Tensor b_q_weight,
                                    torch::Tensor b_qzeros,
                                    torch::Tensor b_scales,
                                    torch::Tensor b_g_idx, bool use_v2_format);
+torch::Tensor gptq_gemm_rdna4_wmma(torch::Tensor a, torch::Tensor b_q_weight,
+                                   torch::Tensor b_qzeros,
+                                   torch::Tensor b_scales,
+                                   torch::Tensor b_g_idx, bool use_v2_format);
 
-torch::Tensor gptq_gemm_rdna3(torch::Tensor a, torch::Tensor b_q_weight,
-                              torch::Tensor b_qzeros, torch::Tensor b_scales,
-                              torch::Tensor b_g_idx, bool use_v2_format) {
-  if (a.dim() == 2 && b_q_weight.dim() == 2 && a.size(1) % 16 == 0 &&
-      b_q_weight.size(1) % 16 == 0 &&
-      ((a.scalar_type() == torch::kBFloat16 && a.size(0) >= 16) ||
-       (a.scalar_type() == torch::kHalf && a.size(0) >= 64))) {
-    return gptq_gemm_rdna3_wmma(a, b_q_weight, b_qzeros, b_scales, b_g_idx,
-                                use_v2_format);
-  }
-
+static torch::Tensor gptq_gemm_rdna_scalar(torch::Tensor a,
+                                           torch::Tensor b_q_weight,
+                                           torch::Tensor b_qzeros,
+                                           torch::Tensor b_scales,
+                                           torch::Tensor b_g_idx,
+                                           bool use_v2_format,
+                                           bool enable_rdna4_m1_decode_opt) {
   TORCH_CHECK(a.is_cuda(), "a must be a CUDA/HIP tensor");
   TORCH_CHECK(b_q_weight.is_cuda(), "b_q_weight must be a CUDA/HIP tensor");
   TORCH_CHECK(b_qzeros.is_cuda(), "b_qzeros must be a CUDA/HIP tensor");
@@ -751,7 +953,6 @@ torch::Tensor gptq_gemm_rdna3(torch::Tensor a, torch::Tensor b_q_weight,
   TORCH_CHECK(size_n % 8 == 0, "N must be a multiple of 8 (64-bit atomic CAS)");
 
   auto opts = torch::TensorOptions().dtype(a.dtype()).device(a.device());
-  at::Tensor c = torch::zeros({size_m, size_n}, opts);
 
   const int* g_idx_ptr = nullptr;
   if (!b_g_idx.device().is_meta() && b_g_idx.numel() > 0) {
@@ -759,6 +960,39 @@ torch::Tensor gptq_gemm_rdna3(torch::Tensor a, torch::Tensor b_q_weight,
                 "b_g_idx must be int32");
     g_idx_ptr = (const int*)b_g_idx.data_ptr();
   }
+
+  const bool use_rdna4_bf16_m1_splitk =
+      enable_rdna4_m1_decode_opt && size_m == 1 &&
+      a.scalar_type() == torch::kBFloat16 && g_idx_ptr == nullptr &&
+      size_k % groups == 0 && (size_k / groups) % 32 == 0;
+
+  if (use_rdna4_bf16_m1_splitk) {
+    auto c = torch::zeros({size_m, size_n}, opts);
+    const int groupsize = size_k / groups;
+    if (vllm::gptq_rdna3::use_medium_n_m1_splitk(size_n, size_k,
+                                                 groupsize)) {
+      vllm::gptq_rdna3::launch_gemm_q4_bf16_m1_splitk<
+          RDNA4_BF16_M1_K_BLOCK_MEDIUM_N>(
+          (const vllm::gptq_rdna3::bf16_t*)a.data_ptr(),
+          (const uint32_t*)b_q_weight.data_ptr(),
+          (const uint32_t*)b_qzeros.data_ptr(),
+          (const vllm::gptq_rdna3::bf16_t*)b_scales.data_ptr(),
+          (vllm::gptq_rdna3::bf16_t*)c.data_ptr(), size_n, size_k, groups,
+          use_v2_format, stream);
+    } else {
+      vllm::gptq_rdna3::launch_gemm_q4_bf16_m1_splitk<
+          RDNA4_BF16_M1_K_BLOCK_DEFAULT>(
+          (const vllm::gptq_rdna3::bf16_t*)a.data_ptr(),
+          (const uint32_t*)b_q_weight.data_ptr(),
+          (const uint32_t*)b_qzeros.data_ptr(),
+          (const vllm::gptq_rdna3::bf16_t*)b_scales.data_ptr(),
+          (vllm::gptq_rdna3::bf16_t*)c.data_ptr(), size_n, size_k, groups,
+          use_v2_format, stream);
+    }
+    return c;
+  }
+
+  auto c = torch::zeros({size_m, size_n}, opts);
 
   if (a.scalar_type() == torch::kHalf) {
     vllm::gptq_rdna3::launch_gemm_q4<half>(
@@ -777,4 +1011,33 @@ torch::Tensor gptq_gemm_rdna3(torch::Tensor a, torch::Tensor b_q_weight,
   }
 
   return c;
+}
+
+torch::Tensor gptq_gemm_rdna3(torch::Tensor a, torch::Tensor b_q_weight,
+                              torch::Tensor b_qzeros, torch::Tensor b_scales,
+                              torch::Tensor b_g_idx, bool use_v2_format) {
+  if (a.dim() == 2 && b_q_weight.dim() == 2 && a.size(1) % 16 == 0 &&
+      b_q_weight.size(1) % 16 == 0 &&
+      ((a.scalar_type() == torch::kBFloat16 && a.size(0) >= 16) ||
+       (a.scalar_type() == torch::kHalf && a.size(0) >= 64))) {
+    return gptq_gemm_rdna3_wmma(a, b_q_weight, b_qzeros, b_scales, b_g_idx,
+                                use_v2_format);
+  }
+
+  return gptq_gemm_rdna_scalar(a, b_q_weight, b_qzeros, b_scales, b_g_idx,
+                               use_v2_format, false);
+}
+
+torch::Tensor gptq_gemm_rdna4(torch::Tensor a, torch::Tensor b_q_weight,
+                              torch::Tensor b_qzeros, torch::Tensor b_scales,
+                              torch::Tensor b_g_idx, bool use_v2_format) {
+  if (a.dim() == 2 && b_q_weight.dim() == 2 && a.size(0) >= 16 &&
+      a.size(1) % 16 == 0 && b_q_weight.size(1) % 16 == 0 &&
+      (a.scalar_type() == torch::kBFloat16 || a.scalar_type() == torch::kHalf)) {
+    return gptq_gemm_rdna4_wmma(a, b_q_weight, b_qzeros, b_scales, b_g_idx,
+                                use_v2_format);
+  }
+
+  return gptq_gemm_rdna_scalar(a, b_q_weight, b_qzeros, b_scales, b_g_idx,
+                               use_v2_format, true);
 }
