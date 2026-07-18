@@ -1316,22 +1316,13 @@ torch::Tensor wvSplitK(const at::Tensor& in_a, const at::Tensor& in_b,
         WVSPLIT_TILE(sYT, 5)
         break;
       case 6:
-        if (use_wave32)
-          WVSPLIT_TILE_CFG(32, 16, sYT, 6)
-        else
-          WVSPLIT_TILE_CFG(64, 16, sYT, 6)
+        WVSPLIT_TILE(sYT, 6)
         break;
       case 7:
-        if (use_wave32)
-          WVSPLIT_TILE_CFG(32, 16, sYT, 7)
-        else
-          WVSPLIT_TILE_CFG(64, 16, sYT, 7)
+        WVSPLIT_TILE(sYT, 7)
         break;
       case 8:
-        if (use_wave32)
-          WVSPLIT_TILE_CFG(32, 16, sYT, 8)
-        else
-          WVSPLIT_TILE_CFG(64, 16, sYT, 8)
+        WVSPLIT_TILE(sYT, 8)
         break;
       default:
         throw std::runtime_error(
