@@ -17,7 +17,9 @@ def _lm_head(vocab_start: int = 10, num_padding: int = 2):
     )
 
 
-def test_get_top_tokens_from_local_logits_tp1(monkeypatch: pytest.MonkeyPatch):
+def test_get_top_tokens_from_local_logits_tp1(
+    monkeypatch: pytest.MonkeyPatch, default_vllm_config
+):
     monkeypatch.setattr(
         "vllm.model_executor.layers.logits_processor."
         "get_tensor_model_parallel_world_size",
@@ -33,7 +35,7 @@ def test_get_top_tokens_from_local_logits_tp1(monkeypatch: pytest.MonkeyPatch):
 
 
 def test_get_top_tokens_from_local_logits_rejects_negative_scale(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, default_vllm_config
 ):
     monkeypatch.setattr(
         "vllm.model_executor.layers.logits_processor."
@@ -47,7 +49,9 @@ def test_get_top_tokens_from_local_logits_rejects_negative_scale(
         )
 
 
-def test_get_top_tokens_from_local_candidates_tp1(monkeypatch: pytest.MonkeyPatch):
+def test_get_top_tokens_from_local_candidates_tp1(
+    monkeypatch: pytest.MonkeyPatch, default_vllm_config
+):
     monkeypatch.setattr(
         "vllm.model_executor.layers.logits_processor."
         "get_tensor_model_parallel_world_size",
