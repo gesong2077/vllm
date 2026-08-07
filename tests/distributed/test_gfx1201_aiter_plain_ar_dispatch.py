@@ -179,23 +179,22 @@ def test_rocm_platform_allows_gfx1201_custom_ar_only_when_explicit(
 
     monkeypatch.setattr(rocm, "_GCN_ARCH", "gfx1201")
     monkeypatch.setattr(rocm, "on_gfx1201", lambda: True)
-    monkeypatch.setenv("VLLM_ROCM_USE_AITER", "1")
-    monkeypatch.delenv("VLLM_ROCM_GFX1201_AITER_PLAIN_AR", raising=False)
-    envs.disable_envs_cache()
+    # Patch the env module used by rocm directly. Other compile-pass tests can
+    # reload vllm.envs, so the module imported during collection is not always
+    # the same object as rocm.envs when the complete ROCm suite is run.
+    monkeypatch.setattr(rocm.envs, "VLLM_ROCM_USE_AITER", True)
+    monkeypatch.setattr(rocm.envs, "VLLM_ROCM_GFX1201_AITER_PLAIN_AR", False)
     assert not rocm.RocmPlatform.use_custom_allreduce()
 
-    monkeypatch.setenv("VLLM_ROCM_GFX1201_AITER_PLAIN_AR", "1")
-    envs.disable_envs_cache()
+    monkeypatch.setattr(rocm.envs, "VLLM_ROCM_GFX1201_AITER_PLAIN_AR", True)
     assert rocm.RocmPlatform.use_custom_allreduce()
 
-    monkeypatch.setenv("VLLM_ROCM_USE_AITER", "0")
-    envs.disable_envs_cache()
+    monkeypatch.setattr(rocm.envs, "VLLM_ROCM_USE_AITER", False)
     assert not rocm.RocmPlatform.use_custom_allreduce()
 
     # The opt-in is specific to gfx1201; it must not widen generic gfx12
     # CustomAllreduce support to gfx1200 or future unvalidated RDNA4 parts.
-    monkeypatch.setenv("VLLM_ROCM_USE_AITER", "1")
-    envs.disable_envs_cache()
+    monkeypatch.setattr(rocm.envs, "VLLM_ROCM_USE_AITER", True)
     monkeypatch.setattr(rocm, "_GCN_ARCH", "gfx1200")
     monkeypatch.setattr(rocm, "on_gfx1201", lambda: False)
     assert not rocm.RocmPlatform.use_custom_allreduce()
