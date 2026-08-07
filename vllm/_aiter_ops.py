@@ -26,6 +26,7 @@ except ImportError:
 # which is a host op, so we cache it once here.
 FP8_DTYPE = current_platform.fp8_dtype()
 _HIPB_MM_INITIALIZED_DEVICES: set[int] = set()
+_GFX1201_AITER_PRESHUFFLED_FP8_REGISTERED = False
 
 
 def _ensure_hipb_mm_extension_initialized() -> None:
@@ -86,8 +87,124 @@ def _probe_gfx12_aiter_gated_rms_quant() -> bool:
     return True
 
 
+def _probe_gfx1201_aiter_gdn_strided_z() -> bool:
+    """Check only the narrow R9700 strided-Qwen-gate capability.
+
+    Registration is capability based while the compiler rewrite itself is
+    separately opt-in. This leaves a callable fallback op available to tests
+    and avoids changing any graph when the environment flag is absent.
+    """
+    if (
+        not current_platform.is_rocm()
+        or not IS_AITER_FOUND
+        or not envs.VLLM_ROCM_USE_AITER
+    ):
+        return False
+
+    from vllm.platforms.rocm import on_gfx1201, on_mi3xx
+
+    if not on_gfx1201() or on_mi3xx():
+        return False
+    try:
+        quant_module = importlib.import_module("aiter.ops.triton.quant")
+        return hasattr(
+            quant_module,
+            "fused_rms_gated_fp8_group_quant_strided_z",
+        )
+    except Exception:
+        return False
+
+
+def _probe_gfx1201_aiter_sigmoid_mul_quant() -> bool:
+    """Check the opt-in Qwen attention gate + FP8 group-quant capability."""
+    if not envs.VLLM_ROCM_GFX1201_FUSED_ATTN_GATE_QUANT:
+        return False
+    if (
+        not current_platform.is_rocm()
+        or not IS_AITER_FOUND
+        or not envs.VLLM_ROCM_USE_AITER
+    ):
+        return False
+
+    from vllm.platforms.rocm import on_gfx1201, on_mi3xx
+
+    if not on_gfx1201() or on_mi3xx():
+        return False
+    try:
+        quant_module = importlib.import_module("aiter.ops.triton.quant")
+        return hasattr(quant_module, "fused_sigmoid_mul_fp8_group_quant")
+    except Exception:
+        return False
+
+
+def _probe_gfx1201_aiter_gdn_prefill() -> bool:
+    """Check the narrow gfx1201 AITER GDN prefill capability.
+
+    Keep this independent from :func:`is_aiter_found_and_supported`, which
+    intentionally gates the full AITER integration (including packed GDN
+    decode) to Instinct GPUs. Runtime tensor semantics are checked again at
+    the Qwen GDN dispatch site before this kernel is called.
+    """
+    if not envs.VLLM_ROCM_GFX1201_AITER_GDN_PREFILL:
+        return False
+    if (
+        not current_platform.is_rocm()
+        or not IS_AITER_FOUND
+        or not envs.VLLM_ROCM_USE_AITER
+    ):
+        return False
+
+    from vllm.platforms.rocm import on_gfx1201, on_mi3xx
+
+    if not on_gfx1201() or on_mi3xx():
+        return False
+
+    try:
+        import inspect
+
+        module = importlib.import_module(
+            "aiter.ops.triton.gated_delta_net.gated_delta_rule"
+        )
+        kernel = getattr(module, "chunk_gated_delta_rule_opt_vk", None)
+        if not callable(kernel):
+            return False
+        # The gfx1201 call relies on these explicit semantic controls. Reject
+        # older AITER versions rather than silently accepting changed defaults.
+        required_parameters = {
+            "q",
+            "k",
+            "v",
+            "o",
+            "g",
+            "beta",
+            "initial_state",
+            "output_final_state",
+            "use_qk_l2norm_in_kernel",
+            "cu_seqlens",
+            "use_chunk_hip",
+            "use_chunk_flydsl",
+            "state_dtype",
+            "use_exp2",
+            "num_decodes",
+            "num_decode_tokens",
+        }
+        return required_parameters.issubset(inspect.signature(kernel).parameters)
+    except Exception:
+        # AITER is optional. A partial or API-incompatible install must leave
+        # the existing in-tree Triton/FLA path fully available.
+        return False
+
+
 GFX12_AITER_GATED_RMS_QUANT_AVAILABLE = _probe_gfx12_aiter_gated_rms_quant()
+GFX1201_AITER_GDN_STRIDED_Z_CAPABLE = _probe_gfx1201_aiter_gdn_strided_z()
+GFX1201_AITER_SIGMOID_MUL_QUANT_AVAILABLE = (
+    _probe_gfx1201_aiter_sigmoid_mul_quant()
+)
+GFX1201_AITER_GDN_PREFILL_AVAILABLE = _probe_gfx1201_aiter_gdn_prefill()
 _GFX12_AITER_GATED_RMS_QUANT_REGISTERED = False
+_GFX1201_AITER_GDN_STRIDED_Z_REGISTERED = False
+_GFX1201_AITER_SIGMOID_MUL_QUANT_REGISTERED = False
+_GFX12_AITER_FUSED_AR_RMS_REGISTERED = False
 
 
 def is_aiter_found_and_supported() -> bool:
@@ -641,6 +758,67 @@ def _rocm_aiter_preshuffled_per_token_w8a8_gemm_impl(
     bias: torch.Tensor | None = None,
     output_dtype: torch.dtype = torch.float16,
 ) -> torch.Tensor:
+    from vllm.platforms.rocm import on_gfx1201
+
+    if envs.VLLM_ROCM_GFX1201_AITER_PRESHUFFLED_FP8 and on_gfx1201():
+        m = A.shape[0]
+        n = B.shape[0]
+        k = A.shape[1]
+        # CK supports the two wide-output projections, but cold-weight tests
+        # show the gfx1201 HIP streamer is faster for every M<=8 decode shape.
+        # For M=9..255 only the two N=5376 shapes still need Triton because CK
+        # reports no solution there.
+        aiter_supports_mid_m = (n, k) in {
+            (8192, 5376),
+            (21504, 5376),
+        }
+        if m <= 8:
+            from vllm import _custom_ops as ops
+            from vllm.utils.platform_utils import num_compute_units
+
+            cu_count = num_compute_units()
+            if m == 1:
+                # The kernel is persistent over output channels, so launching
+                # one workgroup per physical CU is not optimal for a single
+                # token.  Cold-weight sweeps on gfx1201 show that 24 resident
+                # workgroups keep the HBM pipes fuller for the common wide
+                # projections, while the 8192x5376 projection benefits from
+                # 32.  Dispatch by the mathematical shape/quant contract (not
+                # by model name) so any dense per-token/per-channel FP8 model
+                # with the same projection inherits the tuning.
+                if (
+                    envs.VLLM_ROCM_GFX1201_PRESHUFFLED_FP8_SKINNY_CONFIG
+                    == "auto"
+                ):
+                    # The shape-selected AUTO kernels were swept with their
+                    # production resident-workgroup counts.  The two compact
+                    # physical16/P8 schedules saturate at 32 or 48 groups.
+                    cu_count = {
+                        (8192, 5376): 32,
+                        (5376, 4096): 48,
+                        (21504, 5376): 48,
+                        (5376, 10752): 48,
+                    }.get((n, k), 24)
+                else:
+                    cu_count = 32 if (n, k) == (8192, 5376) else 24
+            return ops.wvSplitKQPreShuffledPTPC(
+                B,
+                A,
+                output_dtype,
+                As.contiguous(),
+                Bs.contiguous(),
+                cu_count,
+                bias,
+            )
+        if m < 256 and not aiter_supports_mid_m:
+            from vllm.model_executor.layers.quantization.compressed_tensors.gfx1201_preshuffled_fp8 import (  # noqa: E501
+                gfx1201_preshuffled_ptpc_fp8_mm,
+            )
+
+            return gfx1201_preshuffled_ptpc_fp8_mm(
+                A, B, As, Bs, bias, output_dtype
+            )
+
     from aiter import gemm_a8w8_bpreshuffle
 
     output = gemm_a8w8_bpreshuffle(A, B, As, Bs, None, output_dtype)
@@ -660,6 +838,35 @@ def _rocm_aiter_preshuffled_per_token_w8a8_gemm_fake(
     m = A.shape[0]
     n = B.shape[0]
     return torch.empty(m, n, dtype=output_dtype, device=A.device)
+
+
+def _register_gfx1201_aiter_preshuffled_fp8_op() -> None:
+    """Register only the validated preshuffled linear op on gfx1201.
+
+    Full AITER capability intentionally remains Instinct-only; this narrow
+    registration does not expose unrelated AITER linear kernels on RDNA4.
+    """
+    global _GFX1201_AITER_PRESHUFFLED_FP8_REGISTERED
+    if _GFX1201_AITER_PRESHUFFLED_FP8_REGISTERED:
+        return
+    if not (
+        current_platform.is_rocm()
+        and IS_AITER_FOUND
+        and envs.VLLM_ROCM_USE_AITER
+        and envs.VLLM_ROCM_USE_AITER_LINEAR
+        and envs.VLLM_ROCM_GFX1201_AITER_PRESHUFFLED_FP8
+    ):
+        return
+    from vllm.platforms.rocm import on_gfx1201
+
+    if not on_gfx1201():
+        return
+    direct_register_custom_op(
+        op_name="_rocm_aiter_preshuffled_per_token_w8a8_gemm",
+        op_func=_rocm_aiter_preshuffled_per_token_w8a8_gemm_impl,
+        fake_impl=_rocm_aiter_preshuffled_per_token_w8a8_gemm_fake,
+    )
+    _GFX1201_AITER_PRESHUFFLED_FP8_REGISTERED = True
 
 
 def _rocm_aiter_hipb_mm_fp8_impl(
@@ -877,6 +1084,66 @@ def _rocm_aiter_fused_allreduce_rmsnorm_fake(
     return torch.empty_like(input_), torch.empty_like(residual)
 
 
+def _rocm_aiter_fused_allreduce_rmsnorm_quant_per_token_impl(
+    input_: torch.Tensor,
+    residual: torch.Tensor,
+    weight: torch.Tensor,
+    epsilon: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Fused AllReduce + add-RMSNorm + dynamic per-token FP8 quant."""
+    aiter_ar = rocm_aiter_ops.get_aiter_allreduce()
+    assert aiter_ar is not None, "aiter allreduce must be initialized"
+    ca = aiter_ar.aiter_ca
+
+    total_bytes = input_.numel() * input_.element_size()
+    hidden_dim = input_.shape[-1]
+    token_num = input_.numel() // hidden_dim
+    if input_.dtype in (torch.bfloat16, torch.float16):
+        pack_size = 16 // input_.element_size()
+        hidden_ok = hidden_dim % pack_size == 0 and hidden_dim // pack_size <= 1024
+    else:
+        hidden_ok = False
+    token_ok = token_num <= 80
+    world_size = ca.world_size
+    full_nvlink = ca.fully_connected
+    if world_size == 2:
+        size_ok = True
+    elif full_nvlink and world_size <= 4:
+        size_ok = total_bytes < 256 * 1024
+    elif full_nvlink and world_size <= 8:
+        size_ok = total_bytes < 128 * 1024
+    else:
+        size_ok = False
+    use_1stage = hidden_ok and token_ok and size_ok
+
+    result = ca.custom_fused_ar_rms_quant(
+        input_,
+        residual,
+        weight,
+        epsilon,
+        use_1stage=use_1stage,
+    )
+    assert result is not None
+    return result[0], result[1], result[2]
+
+
+def _rocm_aiter_fused_allreduce_rmsnorm_quant_per_token_fake(
+    input_: torch.Tensor,
+    residual: torch.Tensor,
+    weight: torch.Tensor,
+    epsilon: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    del weight, epsilon
+    quant_out = torch.empty(
+        input_.shape, dtype=FP8_DTYPE, device=input_.device
+    )
+    residual_out = torch.empty_like(residual)
+    scale_out = torch.empty(
+        input_.shape[:-1] + (1,), dtype=torch.float32, device=input_.device
+    )
+    return quant_out, residual_out, scale_out
+
+
 def _rocm_aiter_fused_allreduce_rmsnorm_quant_per_group_impl(
     input_: torch.Tensor,
     residual: torch.Tensor,
@@ -947,6 +1214,141 @@ def _rocm_aiter_fused_allreduce_rmsnorm_quant_per_group_fake(
         device=input_.device,
     )
     return quant_out, residual_out, scale_out
+
+
+def _rocm_aiter_fused_allreduce_rmsnorm_quant_per_group_into_allreduce_out_impl(
+    input_: torch.Tensor,
+    residual: torch.Tensor,
+    weight: torch.Tensor,
+    allreduce_output: torch.Tensor,
+    epsilon: float,
+    group_size: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Fused AR + add-RMSNorm + group quant writing the exact AR output.
+
+    Qwen keeps the reduced value alive for a later copy into a row-parallel
+    output buffer.  The gfx1201 fusion pass proves that the destination is an
+    independent, write-only buffer, then passes it here so AITER can emit the
+    reduced value directly.  Declaring ``allreduce_output`` as a mutated custom
+    op argument preserves compiler ordering while removing both the temporary
+    mirror allocation and the per-layer device-to-device copy.
+    """
+    aiter_ar = rocm_aiter_ops.get_aiter_allreduce()
+    assert aiter_ar is not None, "aiter allreduce must be initialized"
+    ca = aiter_ar.aiter_ca
+
+    total_bytes = input_.numel() * input_.element_size()
+    hidden_dim = input_.shape[-1]
+    token_num = input_.shape[0]
+    if input_.dtype in (torch.bfloat16, torch.float16):
+        pack_size = 16 // input_.element_size()
+        hidden_ok = hidden_dim % pack_size == 0 and hidden_dim // pack_size <= 1024
+    else:
+        hidden_ok = False
+    token_ok = token_num <= 80
+    world_size = ca.world_size
+    full_nvlink = ca.fully_connected
+
+    if world_size == 2:
+        size_ok = True
+    elif full_nvlink and world_size <= 4:
+        size_ok = total_bytes < 256 * 1024
+    elif full_nvlink and world_size <= 8:
+        size_ok = total_bytes < 128 * 1024
+    else:
+        size_ok = False
+
+    if (
+        allreduce_output.shape != input_.shape
+        or allreduce_output.dtype != input_.dtype
+        or allreduce_output.device != input_.device
+        or not allreduce_output.is_contiguous()
+    ):
+        raise ValueError(
+            "allreduce_output must be a contiguous input-shaped tensor with "
+            "the same dtype and device"
+        )
+    result = ca.fused_ar_rms_per_group_quant(
+        input_,
+        residual,
+        w=weight,
+        eps=epsilon,
+        group_size=group_size,
+        registered=torch.cuda.is_current_stream_capturing(),
+        use_1stage=hidden_ok and token_ok and size_ok,
+        allreduce_output=allreduce_output,
+    )
+    assert result is not None
+    return result[0], result[1], result[2]
+
+
+def _rocm_aiter_fused_allreduce_rmsnorm_quant_per_group_into_allreduce_out_fake(
+    input_: torch.Tensor,
+    residual: torch.Tensor,
+    weight: torch.Tensor,
+    allreduce_output: torch.Tensor,
+    epsilon: float,
+    group_size: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    del weight, allreduce_output, epsilon
+    hidden_dim = input_.shape[-1]
+    num_groups = hidden_dim // group_size
+    quant_out = torch.empty(input_.shape, dtype=FP8_DTYPE, device=input_.device)
+    residual_out = torch.empty_like(residual)
+    scale_out = torch.empty(
+        input_.shape[:-1] + (num_groups,),
+        dtype=torch.float32,
+        device=input_.device,
+    )
+    return quant_out, residual_out, scale_out
+
+
+def _rocm_aiter_fused_allreduce_rmsnorm_quant_per_group_with_allreduce_out_impl(
+    input_: torch.Tensor,
+    residual: torch.Tensor,
+    weight: torch.Tensor,
+    epsilon: float,
+    group_size: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Functional mirror form used as the first-stage pattern replacement.
+
+    A follow-up FX rewrite replaces this node and its external ``copy_`` with
+    the mutating ``into_allreduce_out`` form. Keeping this functional form as
+    the matcher replacement avoids relying on Inductor's inability to anchor a
+    multi-output replacement on a dead-but-side-effectful ``copy_`` node.
+    """
+    allreduce_output = torch.empty_like(input_)
+    result = (
+        _rocm_aiter_fused_allreduce_rmsnorm_quant_per_group_into_allreduce_out_impl(
+            input_,
+            residual,
+            weight,
+            allreduce_output,
+            epsilon,
+            group_size,
+        )
+    )
+    return result[0], result[1], result[2], allreduce_output
+
+
+def _rocm_aiter_fused_allreduce_rmsnorm_quant_per_group_with_allreduce_out_fake(
+    input_: torch.Tensor,
+    residual: torch.Tensor,
+    weight: torch.Tensor,
+    epsilon: float,
+    group_size: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    result = (
+        _rocm_aiter_fused_allreduce_rmsnorm_quant_per_group_into_allreduce_out_fake(
+            input_,
+            residual,
+            weight,
+            torch.empty_like(input_),
+            epsilon,
+            group_size,
+        )
+    )
+    return result[0], result[1], result[2], torch.empty_like(input_)
 
 
 def _rocm_aiter_fused_allreduce_rmsnorm_quant_per_group_with_bf16_norm_impl(
@@ -1023,6 +1425,283 @@ def _rocm_aiter_fused_allreduce_rmsnorm_quant_per_group_with_bf16_norm_fake(
     )
     bf16_norm_out = torch.empty_like(input_)
     return quant_out, residual_out, scale_out, bf16_norm_out
+
+
+def _is_gfx1201_ar_rms_weight_bias_1_contract(
+    input_: torch.Tensor,
+    residual: torch.Tensor,
+    weight: torch.Tensor,
+    group_size: int,
+    ca: object,
+) -> bool:
+    """Runtime half of the exact Qwen3.5/3.6-27B graph-only guard."""
+    from vllm.platforms.rocm import on_gfx1201
+
+    return bool(
+        envs.VLLM_ROCM_GFX1201_AITER_AR_RMS_WEIGHT_BIAS_1
+        and envs.VLLM_ROCM_GFX1201_GDN_STRIDED_Z
+        and on_gfx1201()
+        and torch.cuda.is_current_stream_capturing()
+        and getattr(ca, "world_size", 0) == 2
+        and hasattr(ca, "fused_ar_rms_per_group_quant_weight_bias_1")
+        and group_size == 128
+        and input_.dtype == torch.bfloat16
+        and residual.dtype == torch.bfloat16
+        and weight.dtype == torch.bfloat16
+        and input_.ndim == 2
+        and tuple(input_.shape) == (1, 5120)
+        and tuple(residual.shape) == (1, 5120)
+        and tuple(weight.shape) == (5120,)
+        and input_.device == residual.device == weight.device
+        and input_.is_contiguous()
+        and residual.is_contiguous()
+        and weight.is_contiguous()
+    )
+
+
+def _materialize_gemma_bf16_gamma(
+    weight: torch.Tensor, input_: torch.Tensor
+) -> torch.Tensor:
+    """Reproduce the eliminated Gemma gamma pointwise node exactly."""
+    return (weight.float() + 1.0).to(input_.dtype)
+
+
+def _rocm_aiter_fused_allreduce_rmsnorm_quant_per_group_weight_bias_1_impl(
+    input_: torch.Tensor,
+    residual: torch.Tensor,
+    weight: torch.Tensor,
+    epsilon: float,
+    group_size: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    aiter_ar = rocm_aiter_ops.get_aiter_allreduce()
+    assert aiter_ar is not None, "aiter allreduce must be initialized"
+    ca = aiter_ar.aiter_ca
+    if _is_gfx1201_ar_rms_weight_bias_1_contract(
+        input_, residual, weight, group_size, ca
+    ):
+        result = ca.fused_ar_rms_per_group_quant_weight_bias_1(
+            input_,
+            residual,
+            w=weight,
+            eps=epsilon,
+            group_size=group_size,
+            registered=True,
+            use_1stage=True,
+        )
+        assert result is not None
+        return result[0], result[1], result[2]
+
+    gamma = _materialize_gemma_bf16_gamma(weight, input_)
+    return _rocm_aiter_fused_allreduce_rmsnorm_quant_per_group_impl(
+        input_, residual, gamma, epsilon, group_size
+    )
+
+
+def _rocm_aiter_fused_allreduce_rmsnorm_quant_per_group_weight_bias_1_into_allreduce_out_impl(  # noqa: E501
+    input_: torch.Tensor,
+    residual: torch.Tensor,
+    weight: torch.Tensor,
+    allreduce_output: torch.Tensor,
+    epsilon: float,
+    group_size: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    aiter_ar = rocm_aiter_ops.get_aiter_allreduce()
+    assert aiter_ar is not None, "aiter allreduce must be initialized"
+    ca = aiter_ar.aiter_ca
+    if (
+        _is_gfx1201_ar_rms_weight_bias_1_contract(
+            input_, residual, weight, group_size, ca
+        )
+        and allreduce_output.shape == input_.shape
+        and allreduce_output.dtype == input_.dtype
+        and allreduce_output.device == input_.device
+        and allreduce_output.is_contiguous()
+    ):
+        result = ca.fused_ar_rms_per_group_quant_weight_bias_1(
+            input_,
+            residual,
+            w=weight,
+            eps=epsilon,
+            group_size=group_size,
+            registered=True,
+            use_1stage=True,
+            allreduce_output=allreduce_output,
+        )
+        assert result is not None
+        return result[0], result[1], result[2]
+
+    gamma = _materialize_gemma_bf16_gamma(weight, input_)
+    return _rocm_aiter_fused_allreduce_rmsnorm_quant_per_group_into_allreduce_out_impl(  # noqa: E501
+        input_, residual, gamma, allreduce_output, epsilon, group_size
+    )
+
+
+def _rocm_aiter_fused_allreduce_rmsnorm_quant_per_group_weight_bias_1_with_allreduce_out_impl(  # noqa: E501
+    input_: torch.Tensor,
+    residual: torch.Tensor,
+    weight: torch.Tensor,
+    epsilon: float,
+    group_size: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    allreduce_output = torch.empty_like(input_)
+    result = _rocm_aiter_fused_allreduce_rmsnorm_quant_per_group_weight_bias_1_into_allreduce_out_impl(  # noqa: E501
+        input_, residual, weight, allreduce_output, epsilon, group_size
+    )
+    return result[0], result[1], result[2], allreduce_output
+
+
+def _rocm_aiter_fused_allreduce_rmsnorm_quant_per_group_weight_bias_1_with_bf16_norm_impl(  # noqa: E501
+    input_: torch.Tensor,
+    residual: torch.Tensor,
+    weight: torch.Tensor,
+    epsilon: float,
+    group_size: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    aiter_ar = rocm_aiter_ops.get_aiter_allreduce()
+    assert aiter_ar is not None, "aiter allreduce must be initialized"
+    ca = aiter_ar.aiter_ca
+    if _is_gfx1201_ar_rms_weight_bias_1_contract(
+        input_, residual, weight, group_size, ca
+    ):
+        result = ca.fused_ar_rms_per_group_quant_weight_bias_1(
+            input_,
+            residual,
+            w=weight,
+            eps=epsilon,
+            group_size=group_size,
+            registered=True,
+            use_1stage=True,
+            emit_bf16=True,
+        )
+        assert result is not None and len(result) == 4
+        return result[0], result[1], result[2], result[3]
+
+    gamma = _materialize_gemma_bf16_gamma(weight, input_)
+    return _rocm_aiter_fused_allreduce_rmsnorm_quant_per_group_with_bf16_norm_impl(  # noqa: E501
+        input_, residual, gamma, epsilon, group_size
+    )
+
+
+def _register_gfx12_aiter_fused_ar_rms_ops() -> None:
+    """Register only the AITER fused-AR operators validated on gfx12.
+
+    Full AITER registration remains gated to Instinct by
+    ``is_aiter_found_and_supported``.  Registering these lazy custom-op
+    wrappers are enough for the narrow gfx1201 fusion pass and do not make
+    unrelated AITER kernels eligible.
+    """
+    global _GFX12_AITER_FUSED_AR_RMS_REGISTERED
+    if _GFX12_AITER_FUSED_AR_RMS_REGISTERED:
+        return
+    if not (
+        current_platform.is_rocm()
+        and IS_AITER_FOUND
+        and envs.VLLM_ROCM_USE_AITER
+        and envs.VLLM_ROCM_USE_AITER_FUSED_AR_RMS
+    ):
+        return
+
+    from vllm.platforms.rocm import on_gfx12x
+
+    if not on_gfx12x():
+        return
+
+    direct_register_custom_op(
+        op_name="rocm_aiter_fused_allreduce_rmsnorm",
+        op_func=_rocm_aiter_fused_allreduce_rmsnorm_impl,
+        fake_impl=_rocm_aiter_fused_allreduce_rmsnorm_fake,
+    )
+    direct_register_custom_op(
+        op_name="rocm_aiter_fused_allreduce_rmsnorm_quant_per_token",
+        op_func=_rocm_aiter_fused_allreduce_rmsnorm_quant_per_token_impl,
+        fake_impl=_rocm_aiter_fused_allreduce_rmsnorm_quant_per_token_fake,
+    )
+    direct_register_custom_op(
+        op_name="rocm_aiter_fused_allreduce_rmsnorm_quant_per_group",
+        op_func=_rocm_aiter_fused_allreduce_rmsnorm_quant_per_group_impl,
+        fake_impl=_rocm_aiter_fused_allreduce_rmsnorm_quant_per_group_fake,
+    )
+    direct_register_custom_op(
+        op_name=(
+            "rocm_aiter_fused_allreduce_rmsnorm_quant_per_group_with_allreduce_out"
+        ),
+        op_func=(
+            _rocm_aiter_fused_allreduce_rmsnorm_quant_per_group_with_allreduce_out_impl
+        ),
+        fake_impl=(
+            _rocm_aiter_fused_allreduce_rmsnorm_quant_per_group_with_allreduce_out_fake
+        ),
+    )
+    direct_register_custom_op(
+        op_name=(
+            "rocm_aiter_fused_allreduce_rmsnorm_quant_per_group_into_allreduce_out"
+        ),
+        op_func=(
+            _rocm_aiter_fused_allreduce_rmsnorm_quant_per_group_into_allreduce_out_impl
+        ),
+        fake_impl=(
+            _rocm_aiter_fused_allreduce_rmsnorm_quant_per_group_into_allreduce_out_fake
+        ),
+        mutates_args=["allreduce_output"],
+    )
+    direct_register_custom_op(
+        op_name=(
+            "rocm_aiter_fused_allreduce_rmsnorm_quant_per_group_with_bf16_norm"
+        ),
+        op_func=(
+            _rocm_aiter_fused_allreduce_rmsnorm_quant_per_group_with_bf16_norm_impl
+        ),
+        fake_impl=(
+            _rocm_aiter_fused_allreduce_rmsnorm_quant_per_group_with_bf16_norm_fake
+        ),
+    )
+    direct_register_custom_op(
+        op_name=(
+            "rocm_aiter_fused_allreduce_rmsnorm_quant_per_group_weight_bias_1"
+        ),
+        op_func=(
+            _rocm_aiter_fused_allreduce_rmsnorm_quant_per_group_weight_bias_1_impl
+        ),
+        fake_impl=_rocm_aiter_fused_allreduce_rmsnorm_quant_per_group_fake,
+    )
+    direct_register_custom_op(
+        op_name=(
+            "rocm_aiter_fused_allreduce_rmsnorm_quant_per_group_"
+            "weight_bias_1_with_allreduce_out"
+        ),
+        op_func=(
+            _rocm_aiter_fused_allreduce_rmsnorm_quant_per_group_weight_bias_1_with_allreduce_out_impl  # noqa: E501
+        ),
+        fake_impl=(
+            _rocm_aiter_fused_allreduce_rmsnorm_quant_per_group_with_allreduce_out_fake
+        ),
+    )
+    direct_register_custom_op(
+        op_name=(
+            "rocm_aiter_fused_allreduce_rmsnorm_quant_per_group_"
+            "weight_bias_1_into_allreduce_out"
+        ),
+        op_func=(
+            _rocm_aiter_fused_allreduce_rmsnorm_quant_per_group_weight_bias_1_into_allreduce_out_impl  # noqa: E501
+        ),
+        fake_impl=(
+            _rocm_aiter_fused_allreduce_rmsnorm_quant_per_group_into_allreduce_out_fake
+        ),
+        mutates_args=["allreduce_output"],
+    )
+    direct_register_custom_op(
+        op_name=(
+            "rocm_aiter_fused_allreduce_rmsnorm_quant_per_group_"
+            "weight_bias_1_with_bf16_norm"
+        ),
+        op_func=(
+            _rocm_aiter_fused_allreduce_rmsnorm_quant_per_group_weight_bias_1_with_bf16_norm_impl  # noqa: E501
+        ),
+        fake_impl=(
+            _rocm_aiter_fused_allreduce_rmsnorm_quant_per_group_with_bf16_norm_fake
+        ),
+    )
+    _GFX12_AITER_FUSED_AR_RMS_REGISTERED = True
 
 
 def _rocm_aiter_per_tensor_quant_impl(
@@ -1243,6 +1922,187 @@ def _rocm_gfx12_aiter_fused_rms_gated_fp8_group_quant_impl(
 def is_gfx12_aiter_gated_rms_quant_available() -> bool:
     """Whether the dedicated gfx12 gated-RMSNorm fusion can be used."""
     return GFX12_AITER_GATED_RMS_QUANT_AVAILABLE
+
+
+GFX1201_QWEN_GDN_STRIDED_Z_MAX_TOKENS = 8
+
+
+def _is_gfx1201_qwen_gdn_strided_z_contract(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    z: torch.Tensor,
+) -> bool:
+    """Runtime guard for the decode/small-batch stride-aware specialization.
+
+    The direct strided-z kernel wins its isolated large-M microbenchmarks, but
+    consistently regresses Qwen prefill end to end.  Keep it on the M=1--8
+    decode/MTP graphs where it removes a real clone and use the established
+    contiguous fallback for larger prefill graphs.
+    """
+    from vllm.platforms.rocm import on_gfx1201
+
+    return bool(
+        on_gfx1201()
+        and x.device.type == "cuda"
+        and z.device == x.device
+        and weight.device == x.device
+        and x.dtype == torch.bfloat16
+        and z.dtype == torch.bfloat16
+        and weight.dtype == torch.bfloat16
+        and x.ndim == 2
+        and x.shape[1] == 128
+        and x.is_contiguous()
+        and z.ndim == 3
+        and 0 < z.shape[0] <= GFX1201_QWEN_GDN_STRIDED_Z_MAX_TOKENS
+        and z.shape[1:] == (24, 128)
+        and tuple(z.stride()) == (8192, 128, 1)
+        and x.shape[0] == z.shape[0] * 24
+        and weight.shape == (128,)
+        and weight.is_contiguous()
+    )
+
+
+def _rocm_gfx1201_aiter_gdn_strided_z_impl(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    z: torch.Tensor,
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Use direct strided-z addressing or preserve the old clone fallback."""
+    from aiter.ops.triton.quant import (
+        fused_rms_gated_fp8_group_quant,
+        fused_rms_gated_fp8_group_quant_strided_z,
+    )
+    from vllm.model_executor.layers.quantization.utils.quant_utils import (
+        get_fp8_min_max,
+    )
+
+    fp8_min, fp8_max = get_fp8_min_max()
+    common_kwargs = {
+        "out_dtype": FP8_DTYPE,
+        "fp8_min": fp8_min,
+        "fp8_max": fp8_max,
+        "fp8_min_scaling_factor": 1e-10 / fp8_max,
+    }
+    if _is_gfx1201_qwen_gdn_strided_z_contract(x, weight, z):
+        return fused_rms_gated_fp8_group_quant_strided_z(
+            x,
+            weight,
+            z,
+            eps,
+            **common_kwargs,
+        )
+
+    # The compiler pass is intentionally narrow, but retain a semantic
+    # fallback in the custom op itself so unexpected runtime metadata cannot
+    # expose another architecture/shape to the specialized kernel.
+    z_flat = z.reshape(-1, x.shape[-1])
+    return fused_rms_gated_fp8_group_quant(
+        x,
+        weight,
+        None,
+        z_flat,
+        eps,
+        norm_before_gate=True,
+        activation="silu",
+        group_size=128,
+        round_output_to_input_dtype=True,
+        **common_kwargs,
+    )
+
+
+def _rocm_gfx1201_aiter_gdn_strided_z_fake(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    z: torch.Tensor,
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    del weight, z, eps
+    return (
+        torch.empty_like(x, dtype=FP8_DTYPE, device=x.device),
+        torch.empty((x.shape[0], 1), dtype=torch.float32, device=x.device),
+    )
+
+
+def is_gfx1201_aiter_gdn_strided_z_available() -> bool:
+    """Whether the opt-in compiler rewrite may be registered."""
+    return bool(
+        GFX1201_AITER_GDN_STRIDED_Z_CAPABLE
+        and envs.VLLM_ROCM_GFX1201_GDN_STRIDED_Z
+    )
+
+
+def _register_gfx1201_aiter_gdn_strided_z_op() -> None:
+    """Register the guarded op without enabling its graph rewrite."""
+    global _GFX1201_AITER_GDN_STRIDED_Z_REGISTERED
+    if (
+        not GFX1201_AITER_GDN_STRIDED_Z_CAPABLE
+        or _GFX1201_AITER_GDN_STRIDED_Z_REGISTERED
+    ):
+        return
+    direct_register_custom_op(
+        op_name="rocm_gfx1201_aiter_gdn_strided_z",
+        op_func=_rocm_gfx1201_aiter_gdn_strided_z_impl,
+        fake_impl=_rocm_gfx1201_aiter_gdn_strided_z_fake,
+    )
+    _GFX1201_AITER_GDN_STRIDED_Z_REGISTERED = True
+
+
+def _rocm_gfx1201_aiter_sigmoid_mul_fp8_group_quant_impl(
+    output_q: torch.Tensor,
+    output_s: torch.Tensor,
+    x: torch.Tensor,
+    gate: torch.Tensor,
+    group_size: int,
+) -> None:
+    from aiter.ops.triton.quant import fused_sigmoid_mul_fp8_group_quant
+    from vllm.model_executor.layers.quantization.utils.quant_utils import (
+        get_fp8_min_max,
+    )
+
+    fp8_min, fp8_max = get_fp8_min_max()
+    fused_sigmoid_mul_fp8_group_quant(
+        x,
+        gate,
+        group_size=group_size,
+        eps=1e-10,
+        out_dtype=FP8_DTYPE,
+        fp8_min=fp8_min,
+        fp8_max=fp8_max,
+        out_q=output_q,
+        out_s=output_s,
+    )
+
+
+def _rocm_gfx1201_aiter_sigmoid_mul_fp8_group_quant_fake(
+    output_q: torch.Tensor,
+    output_s: torch.Tensor,
+    x: torch.Tensor,
+    gate: torch.Tensor,
+    group_size: int,
+) -> None:
+    del output_q, output_s, x, gate, group_size
+
+
+def is_gfx1201_aiter_sigmoid_mul_quant_available() -> bool:
+    return GFX1201_AITER_SIGMOID_MUL_QUANT_AVAILABLE
+
+
+def _register_gfx1201_aiter_sigmoid_mul_quant_op() -> None:
+    """Register only the opt-in gfx1201 sigmoid-gate quant custom op."""
+    global _GFX1201_AITER_SIGMOID_MUL_QUANT_REGISTERED
+    if (
+        not GFX1201_AITER_SIGMOID_MUL_QUANT_AVAILABLE
+        or _GFX1201_AITER_SIGMOID_MUL_QUANT_REGISTERED
+    ):
+        return
+    direct_register_custom_op(
+        op_name="rocm_aiter_sigmoid_mul_fp8_group_quant",
+        op_func=_rocm_gfx1201_aiter_sigmoid_mul_fp8_group_quant_impl,
+        fake_impl=_rocm_gfx1201_aiter_sigmoid_mul_fp8_group_quant_fake,
+        mutates_args=["output_q", "output_s"],
+    )
+    _GFX1201_AITER_SIGMOID_MUL_QUANT_REGISTERED = True
 
 
 def _register_gfx12_aiter_gated_rms_quant_op() -> None:
@@ -1640,6 +2500,8 @@ class rocm_aiter_ops:
     # Check if the env variable is set
     _AITER_ENABLED = envs.VLLM_ROCM_USE_AITER
     _CUSTOM_ALL_REDUCE_ENABLED = envs.VLLM_ROCM_USE_AITER_CUSTOM_AR
+    _FUSED_ALL_REDUCE_RMS_ENABLED = envs.VLLM_ROCM_USE_AITER_FUSED_AR_RMS
+    _GFX1201_PLAIN_ALL_REDUCE_ENABLED = envs.VLLM_ROCM_GFX1201_AITER_PLAIN_AR
     _LINEAR_ENABLED = envs.VLLM_ROCM_USE_AITER_LINEAR
     _FMOE_ENABLED = envs.VLLM_ROCM_USE_AITER_MOE
     _MLA_ENABLED = envs.VLLM_ROCM_USE_AITER_MLA
@@ -1672,6 +2534,10 @@ class rocm_aiter_ops:
         """
         cls._AITER_ENABLED = envs.VLLM_ROCM_USE_AITER
         cls._CUSTOM_ALL_REDUCE_ENABLED = envs.VLLM_ROCM_USE_AITER_CUSTOM_AR
+        cls._FUSED_ALL_REDUCE_RMS_ENABLED = envs.VLLM_ROCM_USE_AITER_FUSED_AR_RMS
+        cls._GFX1201_PLAIN_ALL_REDUCE_ENABLED = (
+            envs.VLLM_ROCM_GFX1201_AITER_PLAIN_AR
+        )
         cls._LINEAR_ENABLED = envs.VLLM_ROCM_USE_AITER_LINEAR
         cls._FMOE_ENABLED = envs.VLLM_ROCM_USE_AITER_MOE
         cls._MLA_ENABLED = envs.VLLM_ROCM_USE_AITER_MLA
@@ -1685,6 +2551,13 @@ class rocm_aiter_ops:
         cls._TRITON_ROTARY_EMBED = envs.VLLM_ROCM_USE_AITER_TRITON_ROPE
         cls._MOE_SHARED_EXPERTS_ENABLED = envs.VLLM_ROCM_USE_AITER_FUSION_SHARED_EXPERTS
         cls._TRITON_UNQUANT_GEMM = envs.VLLM_ROCM_USE_AITER_TRITON_GEMM
+
+        # Tests and embedded users can update the environment after this
+        # module was imported. Full AITER registration already happened for
+        # supported Instinct devices, while gfx12 needs the narrow fused-AR
+        # wrappers registered lazily when its capability is enabled.
+        if cls._FUSED_ALL_REDUCE_RMS_ENABLED:
+            _register_gfx12_aiter_fused_ar_rms_ops()
 
     @staticmethod
     def get_aiter_activation_type(activation_str: str):
@@ -1766,6 +2639,20 @@ class rocm_aiter_ops:
         return cls.is_linear_enabled()
 
     @classmethod
+    def is_gfx1201_preshuffled_fp8_enabled(cls) -> bool:
+        if not (
+            cls._AITER_ENABLED
+            and cls._LINEAR_ENABLED
+            and envs.VLLM_ROCM_GFX1201_AITER_PRESHUFFLED_FP8
+            and current_platform.is_rocm()
+            and IS_AITER_FOUND
+        ):
+            return False
+        from vllm.platforms.rocm import on_gfx1201
+
+        return on_gfx1201()
+
+    @classmethod
     @if_aiter_supported
     def is_fused_moe_enabled(cls) -> bool:
         return cls._AITER_ENABLED and cls._FMOE_ENABLED
@@ -1835,6 +2722,60 @@ class rocm_aiter_ops:
     @if_aiter_supported
     def is_custom_all_reduce_enabled(cls) -> bool:
         return cls._AITER_ENABLED and cls._CUSTOM_ALL_REDUCE_ENABLED
+
+    @classmethod
+    def is_gfx1201_plain_all_reduce_enabled(cls) -> bool:
+        """Whether the narrow R9700 TP2 graph-only plain AR may initialize.
+
+        This deliberately bypasses ``if_aiter_supported`` because that gate
+        represents complete AITER support and excludes consumer RDNA GPUs.
+        It grants no other gfx12 AITER capability; shape and graph-capture
+        checks remain in ``CudaCommunicator``.
+        """
+        if not (
+            cls._AITER_ENABLED
+            and cls._GFX1201_PLAIN_ALL_REDUCE_ENABLED
+            and current_platform.is_rocm()
+            and IS_AITER_FOUND
+        ):
+            return False
+
+        from vllm.platforms.rocm import on_gfx1201
+
+        return on_gfx1201()
+
+    @classmethod
+    def is_fused_all_reduce_rms_enabled(cls) -> bool:
+        """Whether to initialize AITER solely for fused AR + RMSNorm.
+
+        Plain all-reduce dispatch remains controlled by
+        :meth:`is_custom_all_reduce_enabled`; keeping the capabilities
+        separate lets gfx1201 use its validated small-batch fused graph kernel
+        without exposing the slower plain custom all-reduce backend.
+        """
+        if not (
+            cls._AITER_ENABLED
+            and cls._FUSED_ALL_REDUCE_RMS_ENABLED
+            and current_platform.is_rocm()
+            and IS_AITER_FOUND
+        ):
+            return False
+
+        # Full AITER support remains restricted to Instinct.  This flag is a
+        # narrow, independently validated capability extension for gfx12.
+        from vllm.platforms.rocm import on_gfx12x, on_mi3xx
+
+        return on_mi3xx() or on_gfx12x()
+
+    @classmethod
+    def is_gfx1201_aiter_gdn_prefill_available(cls) -> bool:
+        """Return only the opt-in gfx1201 GDN prefill capability.
+
+        Deliberately do not use ``if_aiter_supported`` here: that decorator
+        is the full Instinct capability gate and widening it would also expose
+        unrelated AITER paths on RDNA4.
+        """
+        return GFX1201_AITER_GDN_PREFILL_AVAILABLE
 
     @classmethod
     @if_aiter_supported
@@ -2138,9 +3079,32 @@ class rocm_aiter_ops:
             )
 
             direct_register_custom_op(
+                op_name="rocm_aiter_fused_allreduce_rmsnorm_quant_per_token",
+                op_func=(
+                    _rocm_aiter_fused_allreduce_rmsnorm_quant_per_token_impl
+                ),
+                fake_impl=(
+                    _rocm_aiter_fused_allreduce_rmsnorm_quant_per_token_fake
+                ),
+            )
+
+            direct_register_custom_op(
                 op_name="rocm_aiter_fused_allreduce_rmsnorm_quant_per_group",
                 op_func=(_rocm_aiter_fused_allreduce_rmsnorm_quant_per_group_impl),
                 fake_impl=(_rocm_aiter_fused_allreduce_rmsnorm_quant_per_group_fake),
+            )
+
+            direct_register_custom_op(
+                op_name="rocm_aiter_fused_allreduce_rmsnorm_quant_per_group_with_allreduce_out",  # noqa: E501
+                op_func=_rocm_aiter_fused_allreduce_rmsnorm_quant_per_group_with_allreduce_out_impl,  # noqa: E501
+                fake_impl=_rocm_aiter_fused_allreduce_rmsnorm_quant_per_group_with_allreduce_out_fake,  # noqa: E501
+            )
+
+            direct_register_custom_op(
+                op_name="rocm_aiter_fused_allreduce_rmsnorm_quant_per_group_into_allreduce_out",  # noqa: E501
+                op_func=_rocm_aiter_fused_allreduce_rmsnorm_quant_per_group_into_allreduce_out_impl,  # noqa: E501
+                fake_impl=_rocm_aiter_fused_allreduce_rmsnorm_quant_per_group_into_allreduce_out_fake,  # noqa: E501
+                mutates_args=["allreduce_output"],
             )
 
             direct_register_custom_op(
@@ -2211,12 +3175,40 @@ class rocm_aiter_ops:
         return torch.ops.vllm.rocm_aiter_fused_allreduce_rmsnorm.default
 
     @staticmethod
+    def get_fused_allreduce_rmsnorm_quant_per_token_op() -> OpOverload:
+        return torch.ops.vllm.rocm_aiter_fused_allreduce_rmsnorm_quant_per_token.default
+
+    @staticmethod
     def get_fused_allreduce_rmsnorm_quant_per_group_op() -> OpOverload:
         return torch.ops.vllm.rocm_aiter_fused_allreduce_rmsnorm_quant_per_group.default
 
     @staticmethod
+    def get_fused_allreduce_rmsnorm_quant_per_group_with_allreduce_out_op() -> OpOverload:  # noqa: E501
+        return torch.ops.vllm.rocm_aiter_fused_allreduce_rmsnorm_quant_per_group_with_allreduce_out.default  # noqa: E501
+
+    @staticmethod
+    def get_fused_allreduce_rmsnorm_quant_per_group_into_allreduce_out_op() -> OpOverload:  # noqa: E501
+        return torch.ops.vllm.rocm_aiter_fused_allreduce_rmsnorm_quant_per_group_into_allreduce_out.default  # noqa: E501
+
+    @staticmethod
     def get_fused_allreduce_rmsnorm_quant_per_group_with_bf16_norm_op() -> OpOverload:  # noqa: E501
         return torch.ops.vllm.rocm_aiter_fused_allreduce_rmsnorm_quant_per_group_with_bf16_norm.default  # noqa: E501
+
+    @staticmethod
+    def get_fused_allreduce_rmsnorm_quant_per_group_weight_bias_1_op() -> OpOverload:  # noqa: E501
+        return torch.ops.vllm.rocm_aiter_fused_allreduce_rmsnorm_quant_per_group_weight_bias_1.default  # noqa: E501
+
+    @staticmethod
+    def get_fused_allreduce_rmsnorm_quant_per_group_weight_bias_1_with_allreduce_out_op() -> OpOverload:  # noqa: E501
+        return torch.ops.vllm.rocm_aiter_fused_allreduce_rmsnorm_quant_per_group_weight_bias_1_with_allreduce_out.default  # noqa: E501
+
+    @staticmethod
+    def get_fused_allreduce_rmsnorm_quant_per_group_weight_bias_1_into_allreduce_out_op() -> OpOverload:  # noqa: E501
+        return torch.ops.vllm.rocm_aiter_fused_allreduce_rmsnorm_quant_per_group_weight_bias_1_into_allreduce_out.default  # noqa: E501
+
+    @staticmethod
+    def get_fused_allreduce_rmsnorm_quant_per_group_weight_bias_1_with_bf16_norm_op() -> OpOverload:  # noqa: E501
+        return torch.ops.vllm.rocm_aiter_fused_allreduce_rmsnorm_quant_per_group_weight_bias_1_with_bf16_norm.default  # noqa: E501
 
     @staticmethod
     def get_fused_mla_dual_rms_norm_op() -> OpOverload:
@@ -2833,6 +3825,22 @@ class rocm_aiter_ops:
         return _check_kernel_tuned(N, K, q_dtype_w, csv_path)
 
     @staticmethod
+    def is_gfx1201_preshuffled_ptpc_fp8_shape_tuned(N: int, K: int) -> bool:
+        """Shapes validated across HIP decode, Triton crossover and AITER prefill."""
+        if not envs.VLLM_ROCM_GFX1201_AITER_PRESHUFFLED_FP8:
+            return False
+        from vllm.platforms.rocm import on_gfx1201
+
+        return on_gfx1201() and (N, K) in {
+            (8192, 5376),
+            (10240, 5376),
+            (5376, 4096),
+            (5376, 8192),
+            (21504, 5376),
+            (5376, 10752),
+        }
+
+    @staticmethod
     def is_per_token_w8a8_gemm_tuned(N: int, K: int, q_dtype_w: torch.dtype) -> bool:
         import aiter.ops.gemm_op_a8w8 as aiter_gemm_a8w8_ops
 
@@ -3251,4 +4259,8 @@ class rocm_aiter_ops:
 
 
 rocm_aiter_ops.register_ops_once()
+_register_gfx1201_aiter_preshuffled_fp8_op()
+_register_gfx12_aiter_fused_ar_rms_ops()
 _register_gfx12_aiter_gated_rms_quant_op()
+_register_gfx1201_aiter_gdn_strided_z_op()
+_register_gfx1201_aiter_sigmoid_mul_quant_op()

@@ -44,6 +44,70 @@ _IS_ROCM_R9700 = (
     current_platform.is_rocm()
     and current_platform.get_device_name().endswith("R9700")
 )
+_ENABLE_GFX1201_COLMAJOR_A_SCALE = (
+    _IS_ROCM_R9700
+    and envs.VLLM_ROCM_GFX1201_BLOCK_FP8_COLMAJOR_A_SCALE
+)
+
+# Pre-materialized column-major activation scales improved the production GEMM
+# at these two token counts.  Once the required transpose-copy was included,
+# however, the weighted gains fell to 0.53% (M=512) and 0.25% (M=8192), with
+# individual-shape regressions of 3.41% and 2.08%.  The prototype is therefore
+# rejected and remains a disabled diagnostic.  Restrict it to the five
+# Qwen3.6-27B TP2 matrices used to derive the result.
+_GFX1201_COLMAJOR_A_SCALE_M = frozenset((512, 8192))
+_GFX1201_QWEN_TP2_BLOCK_FP8_SHAPES = frozenset(
+    (
+        (17408, 5120),
+        (5120, 8704),
+        (8192, 5120),
+        (7168, 5120),
+        (5120, 3072),
+    )
+)
+
+
+def _maybe_materialize_gfx1201_colmajor_a_scale(
+    As: torch.Tensor,
+    *,
+    M: int,
+    N: int,
+    K: int,
+    block_n: int,
+    block_k: int,
+) -> torch.Tensor:
+    """Return an opt-in, private column-major activation-scale copy.
+
+    Changing the producer layout is unsafe for the compiled Qwen graph: plain
+    quantization and several AITER fusions each own a different output-stride
+    contract, while one dynamic prefill graph covers token counts that measured
+    both wins and losses.  Relayout inside this opaque GEMM keeps every producer
+    and graph output unchanged and permits a concrete-M crossover.  The extra
+    copy is intentionally part of the experiment and must earn its cost in an
+    end-to-end or materialization-inclusive benchmark before this is enabled by
+    default.
+    """
+    if (
+        not _ENABLE_GFX1201_COLMAJOR_A_SCALE
+        or M not in _GFX1201_COLMAJOR_A_SCALE_M
+        or (N, K) not in _GFX1201_QWEN_TP2_BLOCK_FP8_SHAPES
+        or block_n != 128
+        or block_k != 128
+        or As.ndim != 2
+        or tuple(As.shape) != (M, triton.cdiv(K, block_k))
+    ):
+        return As
+
+    # A producer may eventually provide the desired layout directly.  Preserve
+    # that tensor instead of paying for a redundant copy.
+    if As.stride() == (1, M):
+        return As
+    if not As.is_contiguous():
+        return As
+
+    column_major = As.transpose(0, 1).contiguous().transpose(0, 1)
+    assert column_major.stride() == (1, M)
+    return column_major
 
 
 def is_fp8(x: torch.dtype | torch.Tensor) -> bool:
@@ -814,27 +878,33 @@ def _w8a8_triton_block_scaled_mm(
     Bs,
     # Shape for matmul
     M,
-    N,
-    K,
+    N: tl.constexpr,
+    K: tl.constexpr,
     # Block size for block-wise quantization
-    group_n,
-    group_k,
+    group_n: tl.constexpr,
+    group_k: tl.constexpr,
     # Stride for inputs and output
-    stride_am,
-    stride_ak,
-    stride_bk,
-    stride_bn,
-    stride_cm,
-    stride_cn,
-    stride_As_m,
-    stride_As_k,
-    stride_Bs_k,
-    stride_Bs_n,
+    stride_am: tl.constexpr,
+    stride_ak: tl.constexpr,
+    stride_bk: tl.constexpr,
+    stride_bn: tl.constexpr,
+    stride_cm: tl.constexpr,
+    stride_cn: tl.constexpr,
+    stride_As_m: tl.constexpr,
+    stride_As_k: tl.constexpr,
+    stride_Bs_k: tl.constexpr,
+    stride_Bs_n: tl.constexpr,
     # Meta-parameters
     BLOCK_SIZE_M: tl.constexpr,
     BLOCK_SIZE_N: tl.constexpr,
     BLOCK_SIZE_K: tl.constexpr,
     GROUP_SIZE_M: tl.constexpr,
+    EVEN_M: tl.constexpr,
+    EVEN_N: tl.constexpr,
+    EVEN_K: tl.constexpr,
+    CONTIGUOUS_FAST_PATH: tl.constexpr,
+    SCALAR_B_SCALE: tl.constexpr,
+    OPAQUE_COMBINED_SCALE: tl.constexpr,
 ):
     """Triton-accelerated function used to perform linear operations (dot
     product) on input tensors `A` and `B` with block-wise quantization, and
@@ -851,27 +921,101 @@ def _w8a8_triton_block_scaled_mm(
     pid_m = first_pid_m + (pid % group_size_m)
     pid_n = (pid % num_pid_in_group) // group_size_m
 
-    offs_am = (pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)) % M
-    offs_bn = (pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)) % N
+    if CONTIGUOUS_FAST_PATH:
+        offs_am = pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)
+        offs_bn = pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
+    else:
+        offs_am = (pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)) % M
+        offs_bn = (pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)) % N
     offs_k = tl.arange(0, BLOCK_SIZE_K)
     a_ptrs = A + (offs_am[:, None] * stride_am + offs_k[None, :] * stride_ak)
     b_ptrs = B + (offs_k[:, None] * stride_bk + offs_bn[None, :] * stride_bn)
 
     As_ptrs = As + offs_am * stride_As_m
-    offs_bsn = offs_bn // group_n
+    if SCALAR_B_SCALE:
+        # BLOCK_SIZE_N divides group_n and the tile starts on a
+        # BLOCK_SIZE_N boundary, so every column uses the same weight scale.
+        # Loading it as a scalar also lets the compiler form one row scale
+        # before broadcasting across the accumulator columns.
+        offs_bsn = (pid_n * BLOCK_SIZE_N) // group_n
+    else:
+        offs_bsn = offs_bn // group_n
     Bs_ptrs = Bs + offs_bsn * stride_Bs_n
 
     accumulator = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
     for k in range(0, tl.cdiv(K, BLOCK_SIZE_K)):
-        a = tl.load(a_ptrs, mask=offs_k[None, :] < K - k * BLOCK_SIZE_K, other=0.0)
-        b = tl.load(b_ptrs, mask=offs_k[:, None] < K - k * BLOCK_SIZE_K, other=0.0)
+        if CONTIGUOUS_FAST_PATH:
+            if EVEN_M and EVEN_K:
+                a = tl.load(a_ptrs)
+            else:
+                a_mask = (offs_am[:, None] < M) & (
+                    offs_k[None, :] < K - k * BLOCK_SIZE_K
+                )
+                a = tl.load(a_ptrs, mask=a_mask, other=0.0)
+            if EVEN_N and EVEN_K:
+                b = tl.load(b_ptrs)
+            else:
+                b_mask = (offs_bn[None, :] < N) & (
+                    offs_k[:, None] < K - k * BLOCK_SIZE_K
+                )
+                b = tl.load(b_ptrs, mask=b_mask, other=0.0)
+        else:
+            a = tl.load(
+                a_ptrs,
+                mask=offs_k[None, :] < K - k * BLOCK_SIZE_K,
+                other=0.0,
+            )
+            b = tl.load(
+                b_ptrs,
+                mask=offs_k[:, None] < K - k * BLOCK_SIZE_K,
+                other=0.0,
+            )
 
         k_start = k * BLOCK_SIZE_K
         offs_ks = k_start // group_k
-        a_s = tl.load(As_ptrs + offs_ks * stride_As_k)
-        b_s = tl.load(Bs_ptrs + offs_ks * stride_Bs_k)
+        if CONTIGUOUS_FAST_PATH:
+            if EVEN_M:
+                a_s = tl.load(As_ptrs + offs_ks * stride_As_k)
+            else:
+                a_s = tl.load(
+                    As_ptrs + offs_ks * stride_As_k,
+                    mask=offs_am < M,
+                    other=0.0,
+                )
+            if SCALAR_B_SCALE or EVEN_N:
+                b_s = tl.load(Bs_ptrs + offs_ks * stride_Bs_k)
+            else:
+                b_s = tl.load(
+                    Bs_ptrs + offs_ks * stride_Bs_k,
+                    mask=offs_bn < N,
+                    other=0.0,
+                )
+        else:
+            a_s = tl.load(As_ptrs + offs_ks * stride_As_k)
+            b_s = tl.load(Bs_ptrs + offs_ks * stride_Bs_k)
 
-        accumulator += tl.dot(a, b) * a_s[:, None] * b_s[None, :]
+        if SCALAR_B_SCALE:
+            dot = tl.dot(a, b)
+            if OPAQUE_COMBINED_SCALE:
+                # Keep the scale product at row granularity on gfx1201. LLVM
+                # otherwise reassociates ``dot * (a_s * b_s)`` into two
+                # output-fragment operations, doubling the VALU work between
+                # successive FP8 WMMA groups. This stays behind a constexpr
+                # benchmark gate until every target shape is validated.
+                row_scale = tl.inline_asm_elementwise(
+                    asm="v_mul_f32_e32 $0, $1, $2",
+                    constraints="=v,v,v",
+                    args=[a_s.to(tl.float32), b_s.to(tl.float32)],
+                    dtype=tl.float32,
+                    is_pure=True,
+                    pack=1,
+                )
+            else:
+                row_scale = a_s * b_s
+            accumulator += dot * row_scale[:, None]
+        else:
+            dot = tl.dot(a, b)
+            accumulator += dot * a_s[:, None] * b_s[None, :]
         a_ptrs += BLOCK_SIZE_K * stride_ak
         b_ptrs += BLOCK_SIZE_K * stride_bk
 
@@ -887,6 +1031,69 @@ def _w8a8_triton_block_scaled_mm(
     c_ptrs = C + stride_cm * offs_cm[:, None] + stride_cn * offs_cn[None, :]
     c_mask = (offs_cm[:, None] < M) & (offs_cn[None, :] < N)
     tl.store(c_ptrs, c, mask=c_mask)
+
+
+_EXACT_M_ONLY_CONFIG_KEY = "_vllm_exact_m_only"
+
+
+class _W8A8BlockFP8ConfigMap(dict[int, Any]):
+    """Block-FP8 configs plus anchors that must match M exactly.
+
+    Most tuning anchors intentionally use nearest-neighbour selection.  A few
+    gfx1201 tiles have a sharp occupancy cliff on either side of the tuned M,
+    so treating those points as ordinary anchors can cause a large regression
+    for a nearby dynamic prefill shape.  Keep the JSON metadata out of the
+    Triton launch dictionary and carry it on the map instead.
+    """
+
+    def __init__(
+        self,
+        configs: dict[int, Any],
+        exact_m_only: set[int],
+    ) -> None:
+        super().__init__(configs)
+        self.exact_m_only = frozenset(exact_m_only)
+
+
+def _parse_w8a8_block_fp8_config_map(
+    serialized: dict[str, Any],
+) -> _W8A8BlockFP8ConfigMap:
+    """Parse JSON configs while removing vLLM-only selection metadata."""
+    loaded_configs: dict[int, Any] = {}
+    exact_m_only: set[int] = set()
+    for key, value in serialized.items():
+        anchor = int(key)
+        config = dict(value)
+        if config.pop(_EXACT_M_ONLY_CONFIG_KEY, False):
+            exact_m_only.add(anchor)
+        loaded_configs[anchor] = config
+    return _W8A8BlockFP8ConfigMap(loaded_configs, exact_m_only)
+
+
+def select_w8a8_block_fp8_config(
+    configs: dict[int, Any], M: int
+) -> dict[str, Any]:
+    """Select a block-FP8 config without leaking exact-M-only anchors.
+
+    Plain dictionaries retain the historical nearest-anchor behaviour.  Maps
+    loaded by :func:`get_w8a8_block_fp8_configs` may additionally mark selected
+    anchors as exact-only in JSON.  Such an anchor wins only for the identical
+    M and is excluded from every neighbouring lookup.
+    """
+    exact_m_only = getattr(configs, "exact_m_only", frozenset())
+    if M in exact_m_only:
+        return configs[M]
+
+    nearest_candidates = (
+        anchor for anchor in configs if anchor not in exact_m_only
+    )
+    try:
+        nearest = min(nearest_candidates, key=lambda anchor: abs(anchor - M))
+    except ValueError as error:
+        raise ValueError(
+            "block-FP8 config map has no nearest-match anchors"
+        ) from error
+    return configs[nearest]
 
 
 @functools.lru_cache
@@ -915,8 +1122,9 @@ def get_w8a8_block_fp8_configs(
                 "Using configuration from %s for W8A8 Block FP8 kernel.",
                 config_file_path,
             )
-            # If a configuration has been found, return it
-            return {int(key): val for key, val in json.load(f).items()}
+            # If a configuration has been found, return it.  Exact-M-only is
+            # loader metadata rather than a Triton launch argument.
+            return _parse_w8a8_block_fp8_config_map(json.load(f))
 
     # If no optimized configuration is available, we will use the default
     # configuration
@@ -997,13 +1205,26 @@ def w8a8_triton_block_scaled_mm(
             A, B, output_dtype, As, Bs
         )
 
+    # Cache the opt-in at import time so the rejected, default-off diagnostic
+    # adds neither an environment lookup nor a Python helper call to the hot
+    # GEMM path.
+    if _ENABLE_GFX1201_COLMAJOR_A_SCALE:
+        As = _maybe_materialize_gfx1201_colmajor_a_scale(
+            As,
+            M=M,
+            N=N,
+            K=K,
+            block_n=block_n,
+            block_k=block_k,
+        )
+
     C_shape = A.shape[:-1] + (N,)
     C = A.new_empty(C_shape, dtype=output_dtype)
 
     configs = get_w8a8_block_fp8_configs(N, K, block_size[0], block_size[1])
     if configs:
         # Get the optimal config if there is one
-        config = configs[min(configs.keys(), key=lambda x: abs(x - M))]
+        config = select_w8a8_block_fp8_config(configs, M)
     else:
         # Default config
         # Block-wise quant: BLOCK_SIZE_N must be divisible by block_size[0]
@@ -1021,6 +1242,14 @@ def w8a8_triton_block_scaled_mm(
         return (
             triton.cdiv(M, META["BLOCK_SIZE_M"]) * triton.cdiv(N, META["BLOCK_SIZE_N"]),
         )
+
+    use_scalar_b_scale = (
+        _IS_ROCM_R9700
+        and envs.VLLM_ROCM_GFX1201_BLOCK_FP8_SCALAR_B_SCALE
+        and config["BLOCK_SIZE_M"] <= 64
+        and config["BLOCK_SIZE_N"] <= block_n
+        and block_n % config["BLOCK_SIZE_N"] == 0
+    )
 
     _w8a8_triton_block_scaled_mm[grid](
         A,
@@ -1043,6 +1272,14 @@ def w8a8_triton_block_scaled_mm(
         As.stride(-1),
         Bs.stride(1),
         Bs.stride(0),
+        EVEN_M=M % config["BLOCK_SIZE_M"] == 0,
+        EVEN_N=N % config["BLOCK_SIZE_N"] == 0,
+        EVEN_K=K % config["BLOCK_SIZE_K"] == 0,
+        CONTIGUOUS_FAST_PATH=(
+            _IS_ROCM_R9700 and envs.VLLM_ROCM_GFX1201_BLOCK_FP8_FASTPATH
+        ),
+        SCALAR_B_SCALE=use_scalar_b_scale,
+        OPAQUE_COMBINED_SCALE=False,
         **config,
     )
 
@@ -1463,7 +1700,16 @@ def process_fp8_weight_block_strategy(
                 weight=weight, weight_scale=weight_scale
             )
 
-    weight = _maybe_pad_fp8_weight(weight)
+    # The generic ROCm padding inserts a 256-byte gap between weight rows.
+    # A full gfx1201 sweep over five dense block-FP8 TP2 shapes and
+    # M=512/2048/4608/8192 found that the gap is harmful to the RDNA4 Triton
+    # kernel: at M=4608 its geometric-mean throughput was 7.5% lower, with
+    # individual losses up to 12%.  Keep the historical optimization for
+    # other ROCm kernels, but make contiguous block-FP8 weights the safe R9700
+    # default for every model rather than relying on a launcher environment
+    # override.
+    if not _IS_ROCM_R9700:
+        weight = _maybe_pad_fp8_weight(weight)
     return weight, weight_scale
 
 

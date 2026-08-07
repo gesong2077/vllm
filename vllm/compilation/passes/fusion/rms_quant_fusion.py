@@ -610,6 +610,78 @@ class FusedAddRMSNormDynamicQuantPattern(RMSNormQuantPattern):
         )
 
 
+class ExplicitAddRMSNormDynamicQuantPattern(RMSNormQuantPattern):
+    """Fuse an explicit residual add followed by RMSNorm and per-token FP8.
+
+    Some architectures (notably Gemma 4's sandwich norm) spell the residual
+    update as ``x = x + residual`` and then call a no-residual RMSNorm.  The
+    ordinary fused-add matcher cannot see through that spelling even though
+    the native fused RMS/quant kernel has exactly the required residual
+    epilogue.  Return the updated residual as a live output so this remains
+    valid when later sublayers consume it.
+    """
+
+    def __init__(
+        self,
+        epsilon: float,
+        quant_dtype: torch.dtype,
+        group_shape: GroupShape = GroupShape.PER_TOKEN,
+        symmetric: bool = True,
+    ) -> None:
+        scale = ScaleDesc(torch.float32, False, group_shape)
+        key = FusedRMSQuantKey(
+            fused_add=True,
+            quant=QuantKey(dtype=quant_dtype, scale=scale, symmetric=symmetric),
+        )
+        super().__init__(epsilon, key)
+
+    def register(self, pm_pass: PatternMatcherPass) -> None:
+        def pattern(
+            input: torch.Tensor,
+            weight: torch.Tensor,
+            residual: torch.Tensor,
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            residual_out = torch.ops.aten.add.Tensor(input, residual)
+            rms = vllm.ir.ops.rms_norm(
+                residual_out, weight, self.epsilon
+            )
+            result, scale = self.quant_matcher(rms)
+            return result, residual_out, scale
+
+        def replacement(
+            input: torch.Tensor,
+            weight: torch.Tensor,
+            residual: torch.Tensor,
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            input = input.to(dtype=self.model_dtype)
+            result = torch.empty_like(input, dtype=self.quant_dtype)
+            scale = self.quant_matcher.make_scale(input)
+            at = auto_functionalized(
+                self.FUSED_OP,
+                result=result,
+                input=input,
+                weight=weight,
+                scale=scale,
+                epsilon=self.epsilon,
+                scale_ub=None,
+                residual=residual,
+            )
+            return at[1], at[3], at[2]
+
+        pm.register_replacement(
+            pattern,
+            replacement,
+            [
+                empty_bf16(5, 16),
+                empty_bf16(16),
+                empty_bf16(5, 16),
+            ],
+            pm.fwd_only,
+            pm_pass,
+            extra_check=_rms_input_weight_dtype_match,
+        )
+
+
 class RMSNormQuantFusionPass(VllmPatternMatcherPass):
     """
     This pass fuses rms_norm & quant custom ops into a fused rms_norm_quant op.
@@ -639,6 +711,11 @@ class RMSNormQuantFusionPass(VllmPatternMatcherPass):
             FusedAddRMSNormDynamicQuantPattern(epsilon, FP8_DTYPE).register(
                 self.patterns
             )
+
+            # Fuse an explicit residual add + rms_norm + per-token quant.
+            ExplicitAddRMSNormDynamicQuantPattern(
+                epsilon, FP8_DTYPE
+            ).register(self.patterns)
 
             # Fuse rms_norm + dynamic per-token fp8 quant
             RMSNormDynamicQuantPattern(epsilon, FP8_DTYPE).register(self.patterns)
@@ -684,5 +761,6 @@ class RMSNormQuantFusionPass(VllmPatternMatcherPass):
             RMSNormDynamicQuantPattern,
             FusedAddRMSNormStaticQuantPattern,
             FusedAddRMSNormDynamicQuantPattern,
+            ExplicitAddRMSNormDynamicQuantPattern,
             FusedAddRMSNormGroupQuantPattern,
         )

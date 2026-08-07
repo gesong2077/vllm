@@ -132,7 +132,10 @@ class AiterPreshuffledPerTokenFp8ScaledMMLinearKernel(FP8ScaledMMLinearKernel):
     ) -> tuple[bool, str | None]:
         if not current_platform.is_rocm():
             return False, "requires ROCm."
-        if not rocm_aiter_ops.is_linear_fp8_enabled():
+        if not (
+            rocm_aiter_ops.is_linear_fp8_enabled()
+            or rocm_aiter_ops.is_gfx1201_preshuffled_fp8_enabled()
+        ):
             return (
                 False,
                 "requires setting `VLLM_ROCM_USE_AITER=1` "
@@ -174,7 +177,12 @@ class AiterPreshuffledPerTokenFp8ScaledMMLinearKernel(FP8ScaledMMLinearKernel):
 
         # Aiter's shuffled per-token Gemm performs better than torch only when its
         # tuned.
-        if not rocm_aiter_ops.is_shuffled_per_token_w8a8_gemm_tuned(N, K, fp8_dtype):
+        if not (
+            rocm_aiter_ops.is_gfx1201_preshuffled_ptpc_fp8_shape_tuned(N, K)
+            or rocm_aiter_ops.is_shuffled_per_token_w8a8_gemm_tuned(
+                N, K, fp8_dtype
+            )
+        ):
             return (
                 False,
                 f"requires a tuned configuration for N: {N} and K: {K} "

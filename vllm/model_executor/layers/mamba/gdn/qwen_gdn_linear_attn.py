@@ -8,14 +8,19 @@ import torch
 from einops import rearrange
 from torch import nn
 
+from vllm import _custom_ops as ops
 from vllm import envs
-from vllm._aiter_ops import rocm_aiter_ops
+from vllm._aiter_ops import (
+    is_gfx1201_aiter_gdn_strided_z_available,
+    rocm_aiter_ops,
+)
 from vllm.config import (
     VllmConfig,
     get_current_vllm_config,
 )
 from vllm.distributed import (
     divide,
+    tensor_model_parallel_all_reduce,
 )
 from vllm.forward_context import ForwardContext, get_forward_context
 from vllm.logger import init_logger
@@ -70,6 +75,9 @@ from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 # references are imported here so that they can be called without per-call
 # import overhead.
 GDN_AITER_TRITON_AVAILABLE = rocm_aiter_ops.are_gdn_triton_kernels_available()
+GFX1201_AITER_GDN_PREFILL_AVAILABLE = (
+    rocm_aiter_ops.is_gfx1201_aiter_gdn_prefill_available()
+)
 
 if GDN_AITER_TRITON_AVAILABLE:
     from aiter.ops.triton.causal_conv1d_update_single_token import (
@@ -79,12 +87,21 @@ if GDN_AITER_TRITON_AVAILABLE:
         fused_rearrange_sigmoid_gated_delta_rule as gdn_aiter_fused_rearrange_sigmoid_gated_delta_rule,  # noqa: E501
     )
 
+if GFX1201_AITER_GDN_PREFILL_AVAILABLE:
+    from aiter.ops.triton.gated_delta_net.gated_delta_rule import (
+        chunk_gated_delta_rule_opt_vk as gfx1201_aiter_chunk_gated_delta_rule_opt_vk,
+    )
+
 logger = init_logger(__name__)
+
+# Paired gfx1201 measurements retained +5.1% at 2048 tokens but only +2.6%
+# at 4096, below the production 3% acceptance gate.
+_GFX1201_AITER_NULL_STATE_MAX_PREFILL_TOKENS = 2048
 
 
 def _resolve_gdn_prefill_backend(
     vllm_config: VllmConfig,
-) -> tuple[str, Literal["triton", "flashinfer", "cutedsl"]]:
+) -> tuple[str, Literal["triton", "flashinfer", "cutedsl", "aiter"]]:
     """Resolve GDN prefill backend.
 
     FlashInfer's GDN prefill kernel is chosen when:
@@ -105,6 +122,15 @@ def _resolve_gdn_prefill_backend(
         else "auto"
     )
     backend = str(backend_cfg).strip().lower()
+
+    # gfx1201 support is deliberately a separate, opt-in operator capability.
+    # Respect an explicit existing backend request; the environment switch only
+    # changes the automatic choice and never widens packed-decode eligibility.
+    if (
+        backend == "auto"
+        and rocm_aiter_ops.is_gfx1201_aiter_gdn_prefill_available()
+    ):
+        return backend, "aiter"
 
     if not current_platform.is_cuda():
         return backend, "triton"
@@ -143,6 +169,7 @@ def _log_gdn_backend_decision(
         vllm_config.model_config.hf_text_config, "linear_key_head_dim", None
     )
     chosen = {
+        "aiter": "AITER opt_vk",
         "flashinfer": "FlashInfer",
         "cutedsl": "CuteDSL",
         "triton": "Triton/FLA",
@@ -209,6 +236,467 @@ def fi_chunk_gated_delta_rule(
         return result.unsqueeze(0), None
 
 
+def _can_use_gfx1201_aiter_gdn_prefill(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    initial_state: torch.Tensor | None,
+    output_final_state: bool,
+    cu_seqlens: torch.Tensor | None,
+    chunk_indices: torch.Tensor | None,
+    chunk_offsets: torch.Tensor | None,
+    use_qk_l2norm_in_kernel: bool,
+    core_attn_out: torch.Tensor | None,
+) -> bool:
+    """Validate the exact Qwen3.5-27B TP2 opt_vk contract.
+
+    The static capability probe checks ROCm, gfx1201, AITER enablement and the
+    installed API. This hot-path check intentionally accepts only the tensor
+    layout and semantics validated for the current model; every other case
+    falls back to the existing in-tree implementation.
+    """
+    if (
+        not GFX1201_AITER_GDN_PREFILL_AVAILABLE
+        or not output_final_state
+        or use_qk_l2norm_in_kernel
+        or cu_seqlens is None
+        or core_attn_out is None
+        or chunk_indices is not None
+        or chunk_offsets is not None
+    ):
+        return False
+
+    tensors = (q, k, v, g, beta, cu_seqlens, core_attn_out)
+    if q.device.type != "cuda" or any(t.device != q.device for t in tensors[1:]):
+        return False
+    if any(not t.is_contiguous() for t in tensors):
+        return False
+
+    # Exact Qwen3.5/3.6 27B TP2 dimensions on R9700:
+    #   H_k=8, H_v=24, K=V=128, flattened variable-length batch B=1.
+    if q.ndim != 4 or q.shape[0] != 1 or q.shape[2:] != (8, 128):
+        return False
+    num_tokens = q.shape[1]
+    if num_tokens <= 0:
+        return False
+    if k.shape != q.shape:
+        return False
+    if v.shape != (1, num_tokens, 24, 128):
+        return False
+    if g.shape != (1, num_tokens, 24) or beta.shape != g.shape:
+        return False
+    if core_attn_out.shape != v.shape:
+        return False
+
+    if q.dtype != torch.bfloat16 or k.dtype != q.dtype or v.dtype != q.dtype:
+        return False
+    if core_attn_out.dtype != q.dtype:
+        return False
+    if g.dtype != torch.float32 or beta.dtype != torch.float32:
+        return False
+
+    if cu_seqlens.ndim != 1 or cu_seqlens.dtype != torch.int32:
+        return False
+    if initial_state is None:
+        # AITER specializes this as USE_INITIAL_STATE=False. The caller only
+        # selects it from CPU scheduler metadata proving every prefill is fresh.
+        if cu_seqlens.numel() <= 1:
+            return False
+    else:
+        if (
+            initial_state.device != q.device
+            or not initial_state.is_contiguous()
+            or initial_state.ndim != 4
+            or initial_state.shape[0] <= 0
+            or initial_state.shape[1:] != (24, 128, 128)
+            or initial_state.dtype != torch.float32
+            or cu_seqlens.numel() != initial_state.shape[0] + 1
+        ):
+            return False
+    return True
+
+
+def _materialize_zero_gdn_initial_state(
+    k: torch.Tensor,
+    v: torch.Tensor,
+    cu_seqlens: torch.Tensor | None,
+) -> torch.Tensor:
+    """Build the semantic fallback for an AITER null-state guard miss."""
+    num_sequences = cu_seqlens.numel() - 1 if cu_seqlens is not None else k.shape[0]
+    return torch.zeros(
+        num_sequences,
+        v.shape[2],
+        v.shape[3],
+        k.shape[3],
+        dtype=torch.float32,
+        device=k.device,
+    )
+
+
+def _prepare_gdn_prefill_initial_state(
+    ssm_state: torch.Tensor,
+    state_indices: torch.Tensor,
+    has_initial_state: torch.Tensor,
+    use_aiter_null_state: bool,
+) -> torch.Tensor | None:
+    """Gather GDN state unless AITER can specialize a fresh batch to zero."""
+    if use_aiter_null_state:
+        return None
+    initial_state = ssm_state[state_indices]
+    initial_state[~has_initial_state, ...] = 0
+    return initial_state
+
+
+def _should_use_gfx1201_aiter_null_state(
+    *,
+    gdn_prefill_backend: str,
+    prefill_all_fresh: bool,
+    num_prefill_tokens: int,
+    state_dtype: torch.dtype,
+    num_k_heads: int,
+    num_v_heads: int,
+    head_k_dim: int,
+    head_v_dim: int,
+) -> bool:
+    """Select the measured short-prefill null-state specialization."""
+    return (
+        GFX1201_AITER_GDN_PREFILL_AVAILABLE
+        and gdn_prefill_backend == "aiter"
+        and prefill_all_fresh
+        and num_prefill_tokens <= _GFX1201_AITER_NULL_STATE_MAX_PREFILL_TOKENS
+        and state_dtype == torch.float32
+        and num_k_heads == 8
+        and num_v_heads == 24
+        and head_k_dim == 128
+        and head_v_dim == 128
+    )
+
+
+def _can_skip_gdn_core_output_zero(
+    *,
+    enable_packed_recurrent_decode: bool,
+    attn_metadata: GDNAttentionMetadata,
+    qkvz: torch.Tensor,
+    core_attn_out: torch.Tensor,
+) -> bool:
+    """Whether packed decode defines every element of ``core_attn_out``.
+
+    The packed recurrent kernel writes every value-head/output-dimension pair
+    for every physical token, including exact zeros for CUDA-graph padding
+    slots.  The strict shape checks keep mixed, speculative, and partially
+    filled buffers on the existing explicit-zero path.
+    """
+    state_indices = attn_metadata.non_spec_state_indices_tensor
+    num_actual_tokens = attn_metadata.num_actual_tokens
+    return bool(
+        enable_packed_recurrent_decode
+        and attn_metadata.spec_sequence_masks is None
+        and attn_metadata.num_prefills == 0
+        and attn_metadata.num_decodes > 0
+        and num_actual_tokens == qkvz.shape[0]
+        and num_actual_tokens == core_attn_out.shape[0]
+        and state_indices is not None
+        and state_indices.ndim == 1
+        and state_indices.shape[0] == num_actual_tokens
+    )
+
+
+def _gfx1201_strided_gdn_ba_decode_enabled() -> bool:
+    """Whether the opt-in is running on the one validated architecture."""
+    if (
+        not envs.VLLM_ROCM_GFX1201_STRIDED_GDN_BA_DECODE
+        or not current_platform.is_rocm()
+    ):
+        return False
+    from vllm.platforms.rocm import on_gfx1201
+
+    return on_gfx1201()
+
+
+def _gfx1201_gdn_dual_projection_enabled() -> bool:
+    """Whether the exact-shape input-projection fusion may be constructed."""
+    if (
+        not envs.VLLM_ROCM_GFX1201_GDN_DUAL_PROJECTION
+        or not envs.VLLM_ROCM_USE_SKINNY_GEMM
+        or envs.VLLM_ROCM_GFX1201_FP8_SKINNY_CONFIG != "p16_y2_u2"
+        or not current_platform.is_rocm()
+        or not current_platform.get_device_name().endswith("R9700")
+    ):
+        return False
+    from vllm.platforms.rocm import on_gfx1201
+    from vllm.utils.platform_utils import num_compute_units
+
+    return on_gfx1201() and num_compute_units() == 32
+
+
+def _can_construct_gfx1201_gdn_dual_projection(
+    *,
+    config: Qwen3NextConfig,
+    num_spec: int,
+    gqa_interleaved_layout: bool,
+    tp_size: int,
+    num_k_heads: int,
+    num_v_heads: int,
+    head_k_dim: int,
+    head_v_dim: int,
+    qkvz_proj: torch.nn.Module,
+    ba_proj: torch.nn.Module,
+) -> bool:
+    """Validate the one checkpoint/operator contract benchmarked on R9700."""
+    if (
+        not _gfx1201_gdn_dual_projection_enabled()
+        or num_spec != 0
+        or gqa_interleaved_layout
+        or tp_size != 2
+        or num_k_heads != 16
+        or num_v_heads != 48
+        or head_k_dim != 128
+        or head_v_dim != 128
+        or getattr(config, "model_type", None)
+        not in ("qwen3_5_text", "qwen3_6_text")
+        or getattr(config, "hidden_size", None) != 5120
+        or getattr(config, "intermediate_size", None) != 17408
+        or getattr(config, "num_hidden_layers", None) != 64
+    ):
+        return False
+
+    q_method = getattr(qkvz_proj, "quant_method", None)
+    q_kernel = getattr(q_method, "fp8_linear", None)
+    q_weight = getattr(qkvz_proj, "weight", None)
+    q_scale = getattr(qkvz_proj, "weight_scale_inv", None)
+    ba_weight = getattr(ba_proj, "weight", None)
+    return bool(
+        getattr(q_method, "block_quant", False)
+        and tuple(getattr(q_method, "weight_block_size", ())) == (128, 128)
+        and q_kernel is not None
+        and hasattr(q_kernel, "quant_fp8")
+        and hasattr(q_kernel, "apply_block_scaled_mm")
+        and hasattr(q_kernel, "use_triton")
+        and q_weight is not None
+        and tuple(q_weight.shape) == (8192, 5120)
+        and q_scale is not None
+        and tuple(q_scale.shape) == (64, 40)
+        and getattr(qkvz_proj, "bias", None) is None
+        and type(getattr(ba_proj, "quant_method", None)).__name__
+        == "UnquantizedLinearMethod"
+        and ba_weight is not None
+        and tuple(ba_weight.shape) == (48, 5120)
+        and getattr(ba_proj, "bias", None) is None
+    )
+
+
+def _can_construct_gfx1201_gdn_strided_z_output(
+    *,
+    config: Qwen3NextConfig,
+    num_spec: int,
+    gqa_interleaved_layout: bool,
+    tp_size: int,
+    num_v_heads: int,
+    head_v_dim: int,
+    norm: torch.nn.Module,
+    out_proj: torch.nn.Module,
+) -> bool:
+    """Validate the explicit small-token GDN output-projection fast path."""
+    q_method = getattr(out_proj, "quant_method", None)
+    q_kernel = getattr(q_method, "fp8_linear", None)
+    weight = getattr(out_proj, "weight", None)
+    weight_scale = getattr(out_proj, "weight_scale_inv", None)
+    checks = {
+        "op": is_gfx1201_aiter_gdn_strided_z_available(),
+        "no_spec": num_spec == 0,
+        "layout": not gqa_interleaved_layout,
+        "tp2": tp_size == 2,
+        "heads": num_v_heads == 48 and head_v_dim == 128,
+        "model": getattr(config, "model_type", None)
+        in ("qwen3_5_text", "qwen3_6_text"),
+        "hidden": getattr(config, "hidden_size", None) == 5120,
+        "norm": (
+            getattr(norm, "eps", None) == 1e-6
+            and getattr(norm, "activation", None) in ("silu", "swish")
+            and getattr(norm, "norm_before_gate", False)
+        ),
+        "block_quant": (
+            getattr(q_method, "block_quant", False)
+            and tuple(getattr(q_method, "weight_block_size", ())) == (128, 128)
+        ),
+        "kernel": q_kernel is not None
+        and hasattr(q_kernel, "apply_block_scaled_mm"),
+        "weight": weight is not None and tuple(weight.shape) == (5120, 3072),
+        "scale": weight_scale is not None
+        and tuple(weight_scale.shape) == (40, 24),
+        "parallel": (
+            getattr(out_proj, "bias", None) is None
+            and getattr(out_proj, "input_is_parallel", False)
+            and getattr(out_proj, "reduce_results", False)
+        ),
+    }
+    supported = all(checks.values())
+    if envs.VLLM_ROCM_GFX1201_GDN_STRIDED_Z and not supported:
+        logger.warning_once(
+            "Rejected explicit gfx1201 GDN strided-Z output path; checks=%s",
+            checks,
+        )
+    return supported
+
+
+def _quantize_gfx1201_gdn_projection_input(
+    self: "QwenGatedDeltaNetAttention",
+    hidden_states: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Keep activation quantization visible to the compile fusion passes."""
+    q_kernel = self.in_proj_qkvz.quant_method.fp8_linear
+    return q_kernel.quant_fp8(
+        hidden_states,
+        getattr(self.in_proj_qkvz, "input_scale", None),
+        getattr(self.in_proj_qkvz, "input_scale_ub", None),
+        use_triton=q_kernel.use_triton,
+    )
+
+
+def _can_use_gfx1201_strided_gdn_ba_decode(
+    *,
+    enabled: bool,
+    num_spec: int,
+    gqa_interleaved_layout: bool,
+    disable_tp_for_ba_proj: bool,
+    enable_packed_recurrent_decode: bool,
+    tp_size: int,
+    num_k_heads: int,
+    num_v_heads: int,
+    head_k_dim: int,
+    head_v_dim: int,
+    attn_metadata: GDNAttentionMetadata,
+    mixed_qkv: torch.Tensor,
+    ba: torch.Tensor,
+    core_attn_out: torch.Tensor,
+) -> bool:
+    """Fail-closed contract for consuming packed ``[b, a]`` as views.
+
+    Only the in-tree packed recurrent decode kernel accepts the token stride
+    inherited by the two half-row views. Prefill, mixed batches, speculative
+    decoding, CUDA-graph padding that is not a full physical write, and every
+    other model/layout stay on the existing materialized inputs.
+    """
+    if (
+        not enabled
+        or num_spec != 0
+        or gqa_interleaved_layout
+        or disable_tp_for_ba_proj
+        or not enable_packed_recurrent_decode
+        or tp_size != 2
+        or num_k_heads != 16
+        or num_v_heads != 48
+        or head_k_dim != 128
+        or head_v_dim != 128
+    ):
+        return False
+
+    num_tokens = mixed_qkv.shape[0] if mixed_qkv.ndim == 2 else -1
+    state_indices = getattr(attn_metadata, "non_spec_state_indices_tensor", None)
+    query_start = getattr(attn_metadata, "non_spec_query_start_loc", None)
+    if (
+        getattr(attn_metadata, "spec_sequence_masks", None) is not None
+        or getattr(attn_metadata, "num_accepted_tokens", None) is not None
+        or getattr(attn_metadata, "num_prefills", -1) != 0
+        or getattr(attn_metadata, "num_prefill_tokens", -1) != 0
+        or getattr(attn_metadata, "num_spec_decodes", -1) != 0
+        or getattr(attn_metadata, "num_spec_decode_tokens", -1) != 0
+        or getattr(attn_metadata, "num_decodes", -1) != num_tokens
+        or getattr(attn_metadata, "num_decode_tokens", -1) != num_tokens
+        or getattr(attn_metadata, "num_actual_tokens", -1) != num_tokens
+        or state_indices is None
+        or state_indices.ndim != 1
+        or state_indices.shape[0] != num_tokens
+        or state_indices.dtype != torch.int32
+        or state_indices.device != mixed_qkv.device
+        or query_start is None
+        or query_start.ndim != 1
+        or query_start.shape[0] != num_tokens + 1
+        or query_start.dtype != torch.int32
+        or query_start.device != mixed_qkv.device
+    ):
+        return False
+
+    if (
+        num_tokens <= 0
+        or mixed_qkv.shape != (num_tokens, 5120)
+        or ba.shape != (num_tokens, 48)
+        or core_attn_out.shape != (num_tokens, 24, 128)
+        or mixed_qkv.dtype != torch.bfloat16
+        or ba.dtype != torch.bfloat16
+        or core_attn_out.dtype != torch.bfloat16
+        or mixed_qkv.device.type != "cuda"
+        or ba.device != mixed_qkv.device
+        or core_attn_out.device != mixed_qkv.device
+        or mixed_qkv.stride() != (8192, 1)
+        or ba.stride() != (48, 1)
+        or core_attn_out.stride() != (3072, 128, 1)
+    ):
+        return False
+    return True
+
+
+@triton.jit
+def _materialize_gdn_ba_kernel(
+    ba,
+    b,
+    a,
+    n_elements,
+    NUM_HEADS: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    token = offsets // NUM_HEADS
+    head = offsets % NUM_HEADS
+    mask = offsets < n_elements
+    ba_offsets = token * (2 * NUM_HEADS) + head
+    tl.store(b + offsets, tl.load(ba + ba_offsets, mask=mask), mask=mask)
+    tl.store(
+        a + offsets,
+        tl.load(ba + ba_offsets + NUM_HEADS, mask=mask),
+        mask=mask,
+    )
+
+
+def _materialize_gdn_ba(
+    ba: torch.Tensor,
+    b: torch.Tensor,
+    a: torch.Tensor,
+) -> None:
+    """Materialize both packed halves with the legacy single-launch shape."""
+    expected = (ba.shape[0], 24) if ba.ndim == 2 else None
+    if (
+        ba.ndim != 2
+        or ba.shape[1] != 48
+        or ba.stride() != (48, 1)
+        or b.shape != expected
+        or a.shape != expected
+        or not b.is_contiguous()
+        or not a.is_contiguous()
+    ):
+        b_view, a_view = ba.chunk(2, dim=-1)
+        b.copy_(b_view)
+        a.copy_(a_view)
+        return
+
+    num_tokens = ba.shape[0]
+    if num_tokens == 0:
+        return
+    n_elements = num_tokens * 24
+    _materialize_gdn_ba_kernel[(triton.cdiv(n_elements, 256),)](
+        ba,
+        b,
+        a,
+        n_elements,
+        NUM_HEADS=24,
+        BLOCK=256,
+        num_warps=4,
+    )
+    return b, a
+
+
 @CustomOp.register("chunk_gated_delta_rule")
 class ChunkGatedDeltaRule(CustomOp):
     def __init__(self) -> None:
@@ -229,8 +717,85 @@ class ChunkGatedDeltaRule(CustomOp):
             self._forward_method = self.forward_cuda
         elif active_backend == "cutedsl":
             self._forward_method = self.forward_cutedsl
+        elif active_backend == "aiter":
+            self._forward_method = self.forward_aiter
         else:
             self._forward_method = self.forward_native
+
+    def forward_aiter(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        g: torch.Tensor,
+        beta: torch.Tensor,
+        initial_state: torch.Tensor | None,
+        output_final_state: bool,
+        cu_seqlens: torch.Tensor | None = None,
+        chunk_indices: torch.Tensor | None = None,
+        chunk_offsets: torch.Tensor | None = None,
+        use_qk_l2norm_in_kernel: bool = True,
+        core_attn_out: torch.Tensor | None = None,
+    ):
+        if not _can_use_gfx1201_aiter_gdn_prefill(
+            q=q,
+            k=k,
+            v=v,
+            g=g,
+            beta=beta,
+            initial_state=initial_state,
+            output_final_state=output_final_state,
+            cu_seqlens=cu_seqlens,
+            chunk_indices=chunk_indices,
+            chunk_offsets=chunk_offsets,
+            use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+            core_attn_out=core_attn_out,
+        ):
+            if initial_state is None:
+                # Preserve an unconditional native fallback without paying this
+                # allocation on the validated AITER cold-prefix path.
+                initial_state = _materialize_zero_gdn_initial_state(
+                    k=k,
+                    v=v,
+                    cu_seqlens=cu_seqlens,
+                )
+            return self.forward_native(
+                q=q,
+                k=k,
+                v=v,
+                g=g,
+                beta=beta,
+                initial_state=initial_state,
+                output_final_state=output_final_state,
+                cu_seqlens=cu_seqlens,
+                chunk_indices=chunk_indices,
+                chunk_offsets=chunk_offsets,
+                use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+                core_attn_out=core_attn_out,
+            )
+
+        assert cu_seqlens is not None
+        assert core_attn_out is not None
+        return gfx1201_aiter_chunk_gated_delta_rule_opt_vk(
+            q=q,
+            k=k,
+            v=v,
+            o=core_attn_out,
+            g=g,
+            beta=beta,
+            initial_state=initial_state,
+            output_final_state=True,
+            use_qk_l2norm_in_kernel=False,
+            cu_seqlens=cu_seqlens,
+            use_chunk_hip=False,
+            use_chunk_flydsl=False,
+            state_dtype=(
+                initial_state.dtype if initial_state is not None else torch.float32
+            ),
+            use_exp2=False,
+            num_decodes=0,
+            num_decode_tokens=0,
+        )
 
     def forward_cuda(
         self,
@@ -474,6 +1039,18 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             quant_config=self.quant_config,
             prefix=f"{prefix}.out_proj",
         )
+        self.use_gfx1201_gdn_strided_z_output = bool(
+            _can_construct_gfx1201_gdn_strided_z_output(
+                config=config,
+                num_spec=self.num_spec,
+                gqa_interleaved_layout=self.gqa_interleaved_layout,
+                tp_size=self.tp_size,
+                num_v_heads=self.num_v_heads,
+                head_v_dim=self.head_v_dim,
+                norm=self.norm,
+                out_proj=self.out_proj,
+            )
+        )
 
         self.chunk_gated_delta_rule = ChunkGatedDeltaRule()
         self.gdn_prefill_backend = self.chunk_gated_delta_rule.gdn_prefill_backend
@@ -481,6 +1058,37 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         self.enable_packed_recurrent_decode = (
             envs.VLLM_ENABLE_FLA_PACKED_RECURRENT_DECODE
         )
+        self.use_gfx1201_strided_gdn_ba_decode = bool(
+            _gfx1201_strided_gdn_ba_decode_enabled()
+            and self.num_spec == 0
+            and not self.gqa_interleaved_layout
+            and not self.disable_tp_for_ba_proj
+            and self.enable_packed_recurrent_decode
+            and self.tp_size == 2
+            and self.num_k_heads == 16
+            and self.num_v_heads == 48
+            and self.head_k_dim == 128
+            and self.head_v_dim == 128
+        )
+        self.use_gfx1201_gdn_dual_projection = bool(
+            _can_construct_gfx1201_gdn_dual_projection(
+                config=config,
+                num_spec=self.num_spec,
+                gqa_interleaved_layout=self.gqa_interleaved_layout,
+                tp_size=self.tp_size,
+                num_k_heads=self.num_k_heads,
+                num_v_heads=self.num_v_heads,
+                head_k_dim=self.head_k_dim,
+                head_v_dim=self.head_v_dim,
+                qkvz_proj=self.in_proj_qkvz,
+                ba_proj=self.in_proj_ba,
+            )
+        )
+        if envs.VLLM_ROCM_GFX1201_GDN_DUAL_PROJECTION:
+            logger.info_once(
+                "gfx1201 GDN dual projection construction enabled=%s",
+                self.use_gfx1201_gdn_dual_projection,
+            )
 
         compilation_config = get_current_vllm_config().compilation_config
         if prefix in compilation_config.static_forward_context:
@@ -781,6 +1389,32 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         The RMSNormGated + quant sequence is eligible for fusion
         by the compilation pass when fuse_norm_quant is enabled.
         """
+        if self.use_gfx1201_gdn_strided_z_output:
+            # Dynamo captures this model once with a large symbolic token
+            # count and reuses the graph for the independently compiled
+            # 1--8 and 9--8192 ranges.  A Python ``num_tokens <= 8`` branch
+            # is therefore folded to the large-token arm before those range
+            # constraints exist.  Keep the guarded custom op in both graphs:
+            # its runtime implementation selects the clone-free strided
+            # kernel only for M<=8 and preserves the contiguous fallback for
+            # every prefill shape.
+            quantized, scales = torch.ops.vllm.rocm_gfx1201_aiter_gdn_strided_z(
+                core_attn_out.reshape(-1, self.head_v_dim),
+                self.norm.weight,
+                z,
+                self.norm.eps,
+            )
+            q_kernel = self.out_proj.quant_method.fp8_linear
+            output_parallel = q_kernel.apply_block_scaled_mm(
+                A=quantized.reshape(num_tokens, -1),
+                B=self.out_proj.weight,
+                As=scales.reshape(num_tokens, -1),
+                Bs=self.out_proj.weight_scale_inv,
+            ).to(dtype=core_attn_out.dtype)
+            projected = tensor_model_parallel_all_reduce(output_parallel)
+            output[:num_tokens] = projected
+            return
+
         z_shape_og = z.shape
         core_attn_out = core_attn_out.reshape(-1, core_attn_out.shape[-1])
         z = z.reshape(-1, z.shape[-1])
@@ -798,8 +1432,21 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         available, otherwise falling back to the generic CUDA path."""
         if GDN_AITER_TRITON_AVAILABLE:
             num_tokens = hidden_states.size(0)
-            projected_states_qkvz, _ = self.in_proj_qkvz(hidden_states)
-            projected_states_ba, _ = self.in_proj_ba(hidden_states)
+            if self.use_gfx1201_gdn_dual_projection and num_tokens == 1:
+                q_activation, q_activation_scale = (
+                    _quantize_gfx1201_gdn_projection_input(self, hidden_states)
+                )
+                projected_states_qkvz, projected_states_ba = (
+                    torch.ops.vllm.qwen_gdn_dual_projection(
+                        hidden_states,
+                        q_activation,
+                        q_activation_scale,
+                        layer_name=_encode_layer_name(self.prefix),
+                    )
+                )
+            else:
+                projected_states_qkvz, _ = self.in_proj_qkvz(hidden_states)
+                projected_states_ba, _ = self.in_proj_ba(hidden_states)
             projected_states_qkvz = projected_states_qkvz.view(num_tokens, -1)
             projected_states_ba = projected_states_ba.view(num_tokens, -1)
             core_attn_out = torch.empty(
@@ -840,8 +1487,19 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         # ============================================================
         # Part 1: Input Projection
         # ============================================================
-        mixed_qkvz, _ = self.in_proj_qkvz(hidden_states)
-        ba, _ = self.in_proj_ba(hidden_states)
+        if self.use_gfx1201_gdn_dual_projection and num_tokens == 1:
+            q_activation, q_activation_scale = (
+                _quantize_gfx1201_gdn_projection_input(self, hidden_states)
+            )
+            mixed_qkvz, ba = torch.ops.vllm.qwen_gdn_dual_projection(
+                hidden_states,
+                q_activation,
+                q_activation_scale,
+                layer_name=_encode_layer_name(self.prefix),
+            )
+        else:
+            mixed_qkvz, _ = self.in_proj_qkvz(hidden_states)
+            ba, _ = self.in_proj_ba(hidden_states)
 
         if self.gqa_interleaved_layout:
             # Qwen3-Next: unpack the interleaved GQA layout
@@ -858,28 +1516,60 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             z_size = self.value_dim // self.tp_size
             mixed_qkv, z = mixed_qkvz.split([qkv_size, z_size], dim=-1)
             z = z.reshape(z.size(0), -1, self.head_v_dim)
-            b, a = self.split_ba(ba)
-            b = b.contiguous()
-            a = a.contiguous()
+            if not self.use_gfx1201_strided_gdn_ba_decode:
+                b, a = self.split_ba(ba)
+                b = b.contiguous()
+                a = a.contiguous()
 
         # ============================================================
         # Part 2: Core Attention (Custom Op)
         # ============================================================
-        # Note: we should not use torch.empty here like other attention backends,
-        # see discussions in https://github.com/vllm-project/vllm/pull/28182
-        core_attn_out = torch.zeros(
-            (num_tokens, self.num_v_heads // self.tp_size, self.head_v_dim),
-            dtype=hidden_states.dtype,
-            device=hidden_states.device,
+        core_output_shape = (
+            num_tokens,
+            self.num_v_heads // self.tp_size,
+            self.head_v_dim,
         )
+        if self.use_gfx1201_strided_gdn_ba_decode:
+            # The guarded packed-BA custom op owns initialization.  Its exact
+            # pure-decode kernel writes every physical element, while every
+            # fallback explicitly zeros this buffer inside the custom-op
+            # boundary.  Allocating empty here keeps 48 redundant zero nodes
+            # out of the M=1 HIP Graph without weakening prefill/mixed/spec
+            # semantics.
+            core_attn_out = torch.empty(
+                core_output_shape,
+                dtype=hidden_states.dtype,
+                device=hidden_states.device,
+            )
+        else:
+            # Other attention backends may only partially write the output;
+            # preserve their existing zero-initialized contract.
+            core_attn_out = torch.zeros(
+                core_output_shape,
+                dtype=hidden_states.dtype,
+                device=hidden_states.device,
+            )
 
-        torch.ops.vllm.qwen_gdn_attention_core(
-            mixed_qkv,
-            b,
-            a,
-            core_attn_out,
-            layer_name=_encode_layer_name(self.prefix),
-        )
+        if self.use_gfx1201_strided_gdn_ba_decode:
+            materialized_ba = torch.empty(
+                (2, num_tokens, 24), dtype=ba.dtype, device=ba.device
+            )
+            torch.ops.vllm.qwen_gdn_attention_core(
+                mixed_qkv,
+                ba,
+                materialized_ba,
+                core_attn_out,
+                layer_name=_encode_layer_name(self.prefix),
+                use_packed_ba=True,
+            )
+        else:
+            torch.ops.vllm.qwen_gdn_attention_core(
+                mixed_qkv,
+                b,
+                a,
+                core_attn_out,
+                layer_name=_encode_layer_name(self.prefix),
+            )
 
         # ============================================================
         # Part 3: Output Projection
@@ -1002,9 +1692,12 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         results are cached globally, so only the first layer incurs
         actual benchmarking cost.
 
-        All kernels including ``chunk_fwd_kernel_o`` now use a fixed
-        ``BT = chunk_size`` (64).  A single warmup pass with T = 64
-        is sufficient to populate the autotuner cache.
+        All kernels use ``BT = chunk_size`` (64). The AITER backend also has
+        an adaptive solve/recompute split at 32 chunks, so it warms one
+        33-chunk input in addition to the single-chunk path. This prevents the
+        first long request from compiling its split-only kernels after the KV
+        cache has consumed most of device memory. Its single-chunk warmup also
+        compiles the null-initial-state specialization used by cold prefixes.
 
         The decode path uses ``gdn_aiter_fused_rearrange_sigmoid_gated_delta_rule``
         which has fixed kernel parameters (no autotuning), so only the
@@ -1020,97 +1713,121 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         num_v_heads = self.num_v_heads // self.tp_size
         _, state_dtype = self.get_state_dtype()
 
-        # All kernels use BT = chunk_size, so a single pass with T = chunk_size
-        # is sufficient to populate every autotuner cache. Mirror the real
-        # prefill path here: build q/k/v/g/beta via fused_post_conv_prep and
-        # then run chunk_gated_delta_rule with in-kernel L2 norm disabled.
-        T = FLA_CHUNK_SIZE
-        dummy_mixed_qkv = torch.randn(
-            T, qkv_or_qkvz.shape[-1] - v_dim, device=device, dtype=dtype
-        )
-        dummy_a = torch.randn(T, num_v_heads, device=device, dtype=dtype)
-        dummy_b = torch.randn(T, num_v_heads, device=device, dtype=dtype)
-        q, k, v, g, beta = fused_post_conv_prep(
-            conv_output=dummy_mixed_qkv,
-            a=dummy_a,
-            b=dummy_b,
-            A_log=self.A_log,
-            dt_bias=self.dt_bias,
-            num_k_heads=num_k_heads,
-            head_k_dim=self.head_k_dim,
-            head_v_dim=self.head_v_dim,
-            apply_l2norm=True,
-            output_g_exp=False,
-        )
-        q = q.unsqueeze(0)
-        k = k.unsqueeze(0)
-        v = v.unsqueeze(0)
-        g = g.unsqueeze(0)
-        beta = beta.unsqueeze(0)
-        state = torch.zeros(
-            1,
-            num_v_heads,
-            self.head_v_dim,
-            self.head_k_dim,
-            device=device,
-            dtype=state_dtype,
-        )
-        cu_seqlens = torch.tensor([0, T], device=device, dtype=torch.int32)
+        warmup_lengths = [FLA_CHUNK_SIZE]
+        if self.gdn_prefill_backend == "aiter":
+            warmup_lengths.append(33 * FLA_CHUNK_SIZE)
 
-        # CuteDSL kernels require metadata
-        chunk_indices = None
-        chunk_offsets = None
-        if self.gdn_prefill_backend == "cutedsl":
-            from vllm.model_executor.layers.mamba.ops.gdn_chunk_cutedsl import (
-                prepare_metadata_cutedsl,
+        for T in warmup_lengths:
+            # Mirror the real prefill path: build q/k/v/g/beta via
+            # fused_post_conv_prep, then invoke the chunk kernel with q/k
+            # already normalized.
+            dummy_mixed_qkv = torch.randn(
+                T, qkv_or_qkvz.shape[-1] - v_dim, device=device, dtype=dtype
             )
+            dummy_a = torch.randn(T, num_v_heads, device=device, dtype=dtype)
+            dummy_b = torch.randn(T, num_v_heads, device=device, dtype=dtype)
+            q, k, v, g, beta = fused_post_conv_prep(
+                conv_output=dummy_mixed_qkv,
+                a=dummy_a,
+                b=dummy_b,
+                A_log=self.A_log,
+                dt_bias=self.dt_bias,
+                num_k_heads=num_k_heads,
+                head_k_dim=self.head_k_dim,
+                head_v_dim=self.head_v_dim,
+                apply_l2norm=True,
+                output_g_exp=False,
+            )
+            q = q.unsqueeze(0)
+            k = k.unsqueeze(0)
+            v = v.unsqueeze(0)
+            g = g.unsqueeze(0)
+            beta = beta.unsqueeze(0)
+            state = torch.zeros(
+                1,
+                num_v_heads,
+                self.head_v_dim,
+                self.head_k_dim,
+                device=device,
+                dtype=state_dtype,
+            )
+            cu_seqlens = torch.tensor([0, T], device=device, dtype=torch.int32)
 
-            chunk_indices, chunk_offsets = prepare_metadata_cutedsl(cu_seqlens, T)
+            # CuteDSL kernels require metadata.
+            chunk_indices = None
+            chunk_offsets = None
+            warmup_core_attn_out = None
+            if self.gdn_prefill_backend == "cutedsl":
+                from vllm.model_executor.layers.mamba.ops.gdn_chunk_cutedsl import (
+                    prepare_metadata_cutedsl,
+                )
 
-        try:
-            self.chunk_gated_delta_rule(
-                q=q,
-                k=k,
-                v=v,
-                g=g,
-                beta=beta,
-                initial_state=state,
-                output_final_state=True,
-                cu_seqlens=cu_seqlens,
-                chunk_indices=chunk_indices,
-                chunk_offsets=chunk_offsets,
-                use_qk_l2norm_in_kernel=False,
-            )
-        except Exception:
-            logger.warning(
-                "GDN prefill kernel warmup (T=%d) failed for "
-                "layer %s. First inference may OOM due to "
-                "autotuner.",
-                T,
-                self.prefix,
-                exc_info=True,
-            )
-        else:
-            logger.debug(
-                "GDN prefill kernel warmup (T=%d) completed for layer %s",
-                T,
-                self.prefix,
-            )
-        finally:
-            del (
-                dummy_mixed_qkv,
-                q,
-                k,
-                v,
-                dummy_a,
-                dummy_b,
-                g,
-                beta,
-                state,
-                cu_seqlens,
-                chunk_indices,
-                chunk_offsets,
-            )
+                chunk_indices, chunk_offsets = prepare_metadata_cutedsl(
+                    cu_seqlens, T
+                )
+            elif self.gdn_prefill_backend == "aiter":
+                warmup_core_attn_out = torch.empty_like(v)
+
+            warmup_initial_states: tuple[torch.Tensor | None, ...] = (state,)
+            if (
+                self.gdn_prefill_backend == "aiter"
+                and T == FLA_CHUNK_SIZE
+                and state_dtype == torch.float32
+                and num_k_heads == 8
+                and num_v_heads == 24
+                and self.head_k_dim == 128
+                and self.head_v_dim == 128
+            ):
+                warmup_initial_states += (None,)
+
+            try:
+                for warmup_initial_state in warmup_initial_states:
+                    self.chunk_gated_delta_rule(
+                        q=q,
+                        k=k,
+                        v=v,
+                        g=g,
+                        beta=beta,
+                        initial_state=warmup_initial_state,
+                        output_final_state=True,
+                        cu_seqlens=cu_seqlens,
+                        chunk_indices=chunk_indices,
+                        chunk_offsets=chunk_offsets,
+                        use_qk_l2norm_in_kernel=False,
+                        core_attn_out=warmup_core_attn_out,
+                    )
+            except Exception:
+                logger.warning(
+                    "GDN prefill kernel warmup (T=%d) failed for "
+                    "layer %s. First inference may OOM due to "
+                    "autotuner.",
+                    T,
+                    self.prefix,
+                    exc_info=True,
+                )
+            else:
+                logger.debug(
+                    "GDN prefill kernel warmup (T=%d) completed for layer %s",
+                    T,
+                    self.prefix,
+                )
+            finally:
+                del (
+                    dummy_mixed_qkv,
+                    q,
+                    k,
+                    v,
+                    dummy_a,
+                    dummy_b,
+                    g,
+                    beta,
+                    state,
+                    cu_seqlens,
+                    chunk_indices,
+                    chunk_offsets,
+                    warmup_core_attn_out,
+                    warmup_initial_states,
+                )
 
         torch.accelerator.empty_cache()
 
@@ -1164,7 +1881,13 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 attn_metadata=attn_metadata,
             )
 
-        core_attn_out.zero_()
+        if not _can_skip_gdn_core_output_zero(
+            enable_packed_recurrent_decode=self.enable_packed_recurrent_decode,
+            attn_metadata=attn_metadata,
+            qkvz=qkvz,
+            core_attn_out=core_attn_out,
+        ):
+            core_attn_out.zero_()
         num_tokens_all = qkvz.shape[0]
         mixed_qkv, z, b, a = self.prepare_gdn_attention_core_inputs(
             qkvz, ba, num_tokens_all
@@ -1430,8 +2153,33 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             prefill_has_initial_state = attn_metadata.prefill_has_initial_state
             assert prefill_state_indices is not None
             assert prefill_has_initial_state is not None
-            initial_state = ssm_state[prefill_state_indices]
-            initial_state[~prefill_has_initial_state, ...] = 0
+            use_aiter_null_state = _should_use_gfx1201_aiter_null_state(
+                gdn_prefill_backend=self.gdn_prefill_backend,
+                prefill_all_fresh=attn_metadata.prefill_all_fresh,
+                num_prefill_tokens=attn_metadata.num_prefill_tokens,
+                state_dtype=ssm_state.dtype,
+                num_k_heads=self.num_k_heads // self.tp_size,
+                num_v_heads=self.num_v_heads // self.tp_size,
+                head_k_dim=self.head_k_dim,
+                head_v_dim=self.head_v_dim,
+            )
+            initial_state = _prepare_gdn_prefill_initial_state(
+                ssm_state=ssm_state,
+                state_indices=prefill_state_indices,
+                has_initial_state=prefill_has_initial_state,
+                use_aiter_null_state=use_aiter_null_state,
+            )
+            prefill_core_attn_out = None
+            if self.gdn_prefill_backend == "aiter":
+                # opt_vk writes directly into the existing attention output
+                # allocation. In mixed decode+prefill batches, the prefill
+                # tensor starts after the peeled decode prefix. With spec
+                # requests, the prefix is safe scratch until index_copy merge.
+                output_start = num_decode_tokens if split_non_spec else 0
+                num_prefill_tokens = query_non_spec.shape[1]
+                prefill_core_attn_out = core_attn_out[
+                    output_start : output_start + num_prefill_tokens
+                ].unsqueeze(0)
             (
                 core_attn_out_non_spec,
                 last_recurrent_state,
@@ -1447,6 +2195,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 chunk_indices=attn_metadata.chunk_indices,
                 chunk_offsets=attn_metadata.chunk_offsets,
                 use_qk_l2norm_in_kernel=False,
+                core_attn_out=prefill_core_attn_out,
             )
             # Init cache
             ssm_state[prefill_state_indices] = last_recurrent_state.to(ssm_state.dtype)
@@ -1616,6 +2365,147 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         return
 
 
+def _run_original_gdn_input_projections(
+    self: QwenGatedDeltaNetAttention,
+    hidden_states: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Call both existing projection modules without changing their dispatch."""
+    qkvz_result = self.in_proj_qkvz(hidden_states)
+    ba_result = self.in_proj_ba(hidden_states)
+    qkvz = qkvz_result[0] if isinstance(qkvz_result, tuple) else qkvz_result
+    ba = ba_result[0] if isinstance(ba_result, tuple) else ba_result
+    return qkvz, ba
+
+
+def _can_run_gfx1201_gdn_dual_projection(
+    self: QwenGatedDeltaNetAttention,
+    hidden_states: torch.Tensor,
+    q_activation: torch.Tensor,
+    q_activation_scale: torch.Tensor,
+) -> bool:
+    """Validate live inputs for the exact M=1 projection contract.
+
+    This operator only computes two projections and has no attention-state or
+    KV-cache side effects.  Construction already requires ``num_spec == 0``;
+    tying its dispatch to live GDN attention metadata unnecessarily disabled
+    it during graph capture and warmup.  Static model/weight requirements are
+    checked at construction, and the C++ entry point repeats strict checks for
+    every weight, scale, output, device, dtype, and layout.  Keep this dynamic
+    gate focused on the activation contract so a redundant Python property
+    check cannot silently disable the production kernel.
+    """
+    return bool(
+        self.use_gfx1201_gdn_dual_projection
+        and self.num_spec == 0
+        and hidden_states.shape == (1, 5120)
+        and hidden_states.dtype == torch.bfloat16
+        and hidden_states.device.type == "cuda"
+        and hidden_states.is_contiguous()
+        and q_activation.shape == (1, 5120)
+        and q_activation.dtype == torch.float8_e4m3fn
+        and q_activation.is_contiguous()
+        and q_activation.device == hidden_states.device
+        and q_activation_scale.shape == (1, 40)
+        and q_activation_scale.dtype == torch.float32
+        and q_activation_scale.is_contiguous()
+        and q_activation_scale.device == hidden_states.device
+    )
+
+
+def _run_original_gdn_input_projections_from_quant(
+    self: QwenGatedDeltaNetAttention,
+    hidden_states: torch.Tensor,
+    q_activation: torch.Tensor,
+    q_activation_scale: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Use the existing block-FP8 GEMM after the already-visible quantizer."""
+    q_kernel = self.in_proj_qkvz.quant_method.fp8_linear
+    qkvz = q_kernel.apply_block_scaled_mm(
+        A=q_activation,
+        B=self.in_proj_qkvz.weight,
+        As=q_activation_scale,
+        Bs=self.in_proj_qkvz.weight_scale_inv,
+    )
+    qkvz = qkvz.to(dtype=torch.bfloat16).view(1, 8192)
+    ba_result = self.in_proj_ba(hidden_states)
+    ba = ba_result[0] if isinstance(ba_result, tuple) else ba_result
+    return qkvz, ba
+
+
+def qwen_gdn_dual_projection(
+    hidden_states: torch.Tensor,
+    q_activation: torch.Tensor,
+    q_activation_scale: torch.Tensor,
+    layer_name: LayerNameType,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fuse Qwen's two GDN input projections only for validated M=1 decode."""
+    layer_name = _resolve_layer_name(layer_name)
+    forward_context: ForwardContext = get_forward_context()
+    self = forward_context.no_compile_layers[layer_name]
+    assert isinstance(self, QwenGatedDeltaNetAttention)
+
+    if not _can_run_gfx1201_gdn_dual_projection(
+        self,
+        hidden_states,
+        q_activation,
+        q_activation_scale,
+    ):
+        q_inputs_valid = bool(
+            q_activation.shape == (1, 5120)
+            and q_activation.dtype == torch.float8_e4m3fn
+            and q_activation.is_contiguous()
+            and q_activation.device == hidden_states.device
+            and q_activation_scale.shape == (1, 40)
+            and q_activation_scale.dtype == torch.float32
+            and q_activation_scale.is_contiguous()
+            and q_activation_scale.device == hidden_states.device
+            and getattr(self.in_proj_qkvz, "weight_scale_inv", None)
+            is not None
+        )
+        if q_inputs_valid:
+            return _run_original_gdn_input_projections_from_quant(
+                self, hidden_states, q_activation, q_activation_scale
+            )
+        return _run_original_gdn_input_projections(self, hidden_states)
+
+    q_output = torch.empty(
+        (1, 8192), dtype=torch.bfloat16, device=hidden_states.device
+    )
+    ba_output = torch.empty(
+        (1, 48), dtype=torch.bfloat16, device=hidden_states.device
+    )
+    ops.gfx1201_gdn_dual_projection(
+        self.in_proj_qkvz.weight,
+        q_activation,
+        q_activation_scale,
+        self.in_proj_qkvz.weight_scale_inv,
+        hidden_states,
+        self.in_proj_ba.weight,
+        q_output,
+        ba_output,
+    )
+    return q_output, ba_output
+
+
+def qwen_gdn_dual_projection_fake(
+    hidden_states: torch.Tensor,
+    q_activation: torch.Tensor,
+    q_activation_scale: torch.Tensor,
+    layer_name: LayerNameType,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    return (
+        hidden_states.new_empty((hidden_states.shape[0], 8192)),
+        hidden_states.new_empty((hidden_states.shape[0], 48)),
+    )
+
+
+direct_register_custom_op(
+    op_name="qwen_gdn_dual_projection",
+    op_func=qwen_gdn_dual_projection,
+    fake_impl=qwen_gdn_dual_projection_fake,
+)
+
+
 def qwen_gdn_attention_core(
     qkv_or_qkvz: torch.Tensor,
     b_or_ba: torch.Tensor,
@@ -1623,6 +2513,7 @@ def qwen_gdn_attention_core(
     core_attn_out: torch.Tensor,
     layer_name: LayerNameType,
     use_aiter: bool = False,
+    use_packed_ba: bool = False,
 ) -> None:
     """Custom op dispatching to _forward_core or _forward_core_rocm.
 
@@ -1634,18 +2525,31 @@ def qwen_gdn_attention_core(
     When ``use_aiter=True`` (AITER Triton path, ROCm only):
         qkv_or_qkvz is [q, k, v, z], b_or_ba is [b, a], a_or_z_out is the
         z output buffer (mutated in-place).
+    When ``use_packed_ba=True`` (guarded gfx1201 Qwen path):
+        qkv_or_qkvz is [q, k, v], b_or_ba is packed [b, a], and
+        a_or_z_out is a contiguous [2, tokens, heads] fallback workspace.
 
     ``core_attn_out`` is always mutated in-place.
     """
     layer_name = _resolve_layer_name(layer_name)
     forward_context: ForwardContext = get_forward_context()
     self = forward_context.no_compile_layers[layer_name]
+    assert not (use_aiter and use_packed_ba)
     if use_aiter:
         self._forward_core_rocm(
             qkvz=qkv_or_qkvz,
             ba=b_or_ba,
             z_out=a_or_z_out,
             core_attn_out=core_attn_out,
+        )
+    elif use_packed_ba:
+        qwen_gdn_attention_core_packed_ba(
+            mixed_qkv=qkv_or_qkvz,
+            ba=b_or_ba,
+            materialized_b=a_or_z_out[0],
+            materialized_a=a_or_z_out[1],
+            core_attn_out=core_attn_out,
+            layer_name=layer_name,
         )
     else:
         self._forward_core(
@@ -1656,6 +2560,99 @@ def qwen_gdn_attention_core(
         )
 
 
+def qwen_gdn_attention_core_packed_ba(
+    mixed_qkv: torch.Tensor,
+    ba: torch.Tensor,
+    materialized_b: torch.Tensor,
+    materialized_a: torch.Tensor,
+    core_attn_out: torch.Tensor,
+    layer_name: LayerNameType,
+) -> None:
+    """Consume packed Qwen3.6 ``[b, a]`` without a decode copy when safe.
+
+    The opt-in model branch removes the compiled split/copy node. This custom
+    op re-checks live attention metadata before exposing stride-(48, 1) views
+    to the packed recurrent kernel. Every prefill, mixed, warmup, speculative,
+    padded-partial, or unexpected layout uses a single fused materialization
+    and the unchanged core dispatcher.
+    """
+    layer_name = _resolve_layer_name(layer_name)
+    forward_context: ForwardContext = get_forward_context()
+    self = forward_context.no_compile_layers[layer_name]
+    assert isinstance(self, QwenGatedDeltaNetAttention)
+
+    attn_metadata_raw = forward_context.attn_metadata
+    attn_metadata = None
+    if isinstance(attn_metadata_raw, dict):
+        candidate = attn_metadata_raw.get(self.prefix)
+        if isinstance(candidate, GDNAttentionMetadata):
+            attn_metadata = candidate
+
+    use_strided_views = bool(
+        attn_metadata is not None
+        and _can_use_gfx1201_strided_gdn_ba_decode(
+            enabled=self.use_gfx1201_strided_gdn_ba_decode,
+            num_spec=self.num_spec,
+            gqa_interleaved_layout=self.gqa_interleaved_layout,
+            disable_tp_for_ba_proj=self.disable_tp_for_ba_proj,
+            enable_packed_recurrent_decode=self.enable_packed_recurrent_decode,
+            tp_size=self.tp_size,
+            num_k_heads=self.num_k_heads,
+            num_v_heads=self.num_v_heads,
+            head_k_dim=self.head_k_dim,
+            head_v_dim=self.head_v_dim,
+            attn_metadata=attn_metadata,
+            mixed_qkv=mixed_qkv,
+            ba=ba,
+            core_attn_out=core_attn_out,
+        )
+    )
+    skip_output_zero = bool(
+        use_strided_views
+        and attn_metadata is not None
+        and _can_skip_gdn_core_output_zero(
+            enable_packed_recurrent_decode=self.enable_packed_recurrent_decode,
+            attn_metadata=attn_metadata,
+            qkvz=mixed_qkv,
+            core_attn_out=core_attn_out,
+        )
+    )
+    if not skip_output_zero:
+        core_attn_out.zero_()
+    if use_strided_views:
+        b, a = ba.chunk(2, dim=-1)
+    else:
+        _materialize_gdn_ba(ba, materialized_b, materialized_a)
+        b, a = materialized_b, materialized_a
+
+    self._forward_core(
+        mixed_qkv=mixed_qkv,
+        b=b,
+        a=a,
+        core_attn_out=core_attn_out,
+    )
+
+
+def gdn_attention_core_packed_ba_fake(
+    mixed_qkv: torch.Tensor,
+    ba: torch.Tensor,
+    materialized_b: torch.Tensor,
+    materialized_a: torch.Tensor,
+    core_attn_out: torch.Tensor,
+    layer_name: LayerNameType,
+) -> None:
+    """Fake implementation for torch.compile."""
+    return
+
+
+direct_register_custom_op(
+    op_name="qwen_gdn_attention_core_packed_ba",
+    op_func=qwen_gdn_attention_core_packed_ba,
+    mutates_args=["materialized_b", "materialized_a", "core_attn_out"],
+    fake_impl=gdn_attention_core_packed_ba_fake,
+)
+
+
 def gdn_attention_core_fake(
     qkv_or_qkvz: torch.Tensor,
     b_or_ba: torch.Tensor,
@@ -1663,6 +2660,7 @@ def gdn_attention_core_fake(
     core_attn_out: torch.Tensor,
     layer_name: LayerNameType,
     use_aiter: bool = False,
+    use_packed_ba: bool = False,
 ) -> None:
     """Fake implementation for torch.compile."""
     return

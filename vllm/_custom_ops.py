@@ -2255,6 +2255,60 @@ def wvSplitKQBlock(
     return out
 
 
+def wvSplitKQPreShuffledPTPC(
+    weight: torch.Tensor,
+    activation: torch.Tensor,
+    out_dtype: torch.dtype,
+    activation_scale: torch.Tensor,
+    weight_scale: torch.Tensor,
+    cu_count: int,
+    bias: torch.Tensor = None,
+) -> torch.Tensor:
+    """Small-M gfx12 GEMM over AITER's 16x16 preshuffled FP8 weight."""
+    out = torch.empty(
+        (activation.shape[0], weight.shape[0]),
+        dtype=out_dtype,
+        device=activation.device,
+    )
+    torch.ops._rocm_C.wvSplitKQPreShuffledPTPC(
+        weight,
+        activation,
+        bias,
+        out,
+        activation_scale,
+        weight_scale,
+        cu_count,
+    )
+    return out
+
+
+def wvSplitKQRowMajorPTPC(
+    weight: torch.Tensor,
+    activation: torch.Tensor,
+    out_dtype: torch.dtype,
+    activation_scale: torch.Tensor,
+    weight_scale: torch.Tensor,
+    cu_count: int,
+    bias: torch.Tensor = None,
+) -> torch.Tensor:
+    """Small-M gfx12 PT/PC FP8 GEMM over a row-major ``[N, K]`` weight."""
+    out = torch.empty(
+        (activation.shape[0], weight.shape[0]),
+        dtype=out_dtype,
+        device=activation.device,
+    )
+    torch.ops._rocm_C.wvSplitKQRowMajorPTPC(
+        weight,
+        activation,
+        bias,
+        out,
+        activation_scale,
+        weight_scale,
+        cu_count,
+    )
+    return out
+
+
 if hasattr(torch.ops, "_rocm_C") and hasattr(torch.ops._rocm_C, "wvSplitKQBlock"):
 
     @register_fake("_rocm_C::wvSplitKQBlock")
@@ -2266,6 +2320,81 @@ if hasattr(torch.ops, "_rocm_C") and hasattr(torch.ops._rocm_C, "wvSplitKQBlock"
         scale_a: torch.Tensor,
         scale_b: torch.Tensor,
         cu_count: int,
+    ) -> None:
+        return None
+
+
+if hasattr(torch.ops, "_rocm_C") and hasattr(
+    torch.ops._rocm_C, "wvSplitKQPreShuffledPTPC"
+):
+
+    @register_fake("_rocm_C::wvSplitKQPreShuffledPTPC")
+    def _wv_split_kq_preshuffled_ptpc_fake(
+        weight: torch.Tensor,
+        activation: torch.Tensor,
+        bias: torch.Tensor | None,
+        out: torch.Tensor,
+        activation_scale: torch.Tensor,
+        weight_scale: torch.Tensor,
+        cu_count: int,
+    ) -> None:
+        return None
+
+
+if hasattr(torch.ops, "_rocm_C") and hasattr(
+    torch.ops._rocm_C, "wvSplitKQRowMajorPTPC"
+):
+
+    @register_fake("_rocm_C::wvSplitKQRowMajorPTPC")
+    def _wv_split_kq_row_major_ptpc_fake(
+        weight: torch.Tensor,
+        activation: torch.Tensor,
+        bias: torch.Tensor | None,
+        out: torch.Tensor,
+        activation_scale: torch.Tensor,
+        weight_scale: torch.Tensor,
+        cu_count: int,
+    ) -> None:
+        return None
+
+
+def gfx1201_gdn_dual_projection(
+    q_weight: torch.Tensor,
+    q_activation: torch.Tensor,
+    q_activation_scale: torch.Tensor,
+    q_weight_scale: torch.Tensor,
+    hidden: torch.Tensor,
+    ba_weight: torch.Tensor,
+    q_output: torch.Tensor,
+    ba_output: torch.Tensor,
+) -> None:
+    """Exact-shape gfx1201 Qwen GDN input-projection fusion."""
+    torch.ops._rocm_C.gfx1201_gdn_dual_projection(
+        q_weight,
+        q_activation,
+        q_activation_scale,
+        q_weight_scale,
+        hidden,
+        ba_weight,
+        q_output,
+        ba_output,
+    )
+
+
+if hasattr(torch.ops, "_rocm_C") and hasattr(
+    torch.ops._rocm_C, "gfx1201_gdn_dual_projection"
+):
+
+    @register_fake("_rocm_C::gfx1201_gdn_dual_projection")
+    def _gfx1201_gdn_dual_projection_fake(
+        q_weight: torch.Tensor,
+        q_activation: torch.Tensor,
+        q_activation_scale: torch.Tensor,
+        q_weight_scale: torch.Tensor,
+        hidden: torch.Tensor,
+        ba_weight: torch.Tensor,
+        q_output: torch.Tensor,
+        ba_output: torch.Tensor,
     ) -> None:
         return None
 

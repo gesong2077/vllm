@@ -1921,7 +1921,24 @@ class VllmConfig:
             from vllm._aiter_ops import rocm_aiter_ops
 
             max_size: int | None = None
-            if rocm_aiter_ops.is_custom_all_reduce_enabled():
+            if rocm_aiter_ops.is_fused_all_reduce_rms_enabled():
+                from vllm.distributed.device_communicators.aiter_custom_all_reduce import (  # noqa: E501
+                    AiterCustomAllreduce,
+                )
+                from vllm.platforms.rocm import on_gfx12x
+
+                max_size = AiterCustomAllreduce.effective_max_size()
+                if on_gfx12x() and self.model_config is not None:
+                    # RDNA4 graph benchmarks validate the fused kernel through
+                    # eight tokens. Add an exact endpoint so larger decode
+                    # batches and prefill compile without the fusion.
+                    assert isinstance(self.model_config.dtype, torch.dtype)
+                    max_size = (
+                        self.model_config.get_hidden_size()
+                        * self.model_config.dtype.itemsize
+                        * 8
+                    )
+            elif rocm_aiter_ops.is_custom_all_reduce_enabled():
                 from vllm.distributed.device_communicators.aiter_custom_all_reduce import (  # noqa: E501
                     AiterCustomAllreduce,
                 )

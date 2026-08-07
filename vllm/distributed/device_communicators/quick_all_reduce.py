@@ -232,12 +232,14 @@ class QuickAllReduce:
         # VLLM_ROCM_QUICK_REDUCE_MAX_SIZE_BYTES_MB is specified in MB
         qr_max_size = envs.VLLM_ROCM_QUICK_REDUCE_MAX_SIZE_BYTES_MB
         if qr_max_size is None and self._rocm_is_rdna4():
-            # On PCIe-connected RDNA4 TP=2, FP QuickReduce wins for decode-size
-            # tensors but loses to CustomAllreduce once activations grow into
-            # prefill sizes (for Qwen hidden=5120 the crossover is below 1 MiB).
-            # Cap the dispatch range so large prefills fall through to the
-            # faster Custom/PyNCCL backend and keep the IPC allocation small.
-            qr_max_size = 1
+            # gfx1201 TP2 benchmarks show a stable QuickReduce advantage over
+            # PyNCCL from 1 MiB through the full 8192-token prefill shapes:
+            # 80 MiB at hidden=5120 (Qwen) and 84 MiB at hidden=5376 (Gemma).
+            # Keep the generic 1 MiB FP16 minimum-size table in force so
+            # decode-sized tensors still fall through to PyNCCL, where the
+            # strict peer rendezvous can regress TPOT. 96 MiB covers both
+            # validated dense-model shapes without changing small messages.
+            qr_max_size = 96
         if qr_max_size is not None:
             if qr_max_size < 1:
                 logger.info(
@@ -249,14 +251,6 @@ class QuickAllReduce:
             qr_max_size if qr_max_size is not None else ops.qr_max_size()
         )
         qr_min_size = self._get_qr_min_size(effective_qr_max_size)
-        if (
-            qr_min_size is None
-            and self._rocm_is_rdna4()
-            and self.qr_quant_level == QuickReduceRegime.FP
-        ):
-            # The generic table starts FP QuickReduce at 1 MiB, which excludes
-            # the decode tensors where RDNA4 actually benefits from it.
-            qr_min_size = 0
         self._ptr = ops.init_custom_qr(self.rank, self.world_size, qr_max_size)
         self.qr_max_size = effective_qr_max_size
         self.qr_min_size = qr_min_size

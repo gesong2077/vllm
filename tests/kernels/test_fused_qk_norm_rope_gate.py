@@ -36,6 +36,8 @@ def _ref_qk_rmsnorm_rope_gate(
     num_kv_heads: int,
     head_dim: int,
     rotary_dim: int,
+    mrope_section: list[int] | None = None,
+    mrope_interleaved: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """PyTorch reference: split + RMSNorm + partial NeoX RoPE + gate extraction.
 
@@ -64,9 +66,37 @@ def _ref_qk_rmsnorm_rope_gate(
 
     # Partial NeoX RoPE on the first ``rotary_dim`` elements of each head;
     # cos_sin_cache row is packed as [cos(half) | sin(half)].
-    pos = positions.view(-1)
-    cos = cos_sin_cache[pos, :half].float()[:, None, :]
-    sin = cos_sin_cache[pos, half:rotary_dim].float()[:, None, :]
+    cos_sin = cos_sin_cache[positions]
+    cos, sin = cos_sin.chunk(2, dim=-1)
+    if mrope_section is not None:
+        assert positions.ndim == 2 and positions.shape[0] == 3
+        if mrope_interleaved:
+            cos_out = cos[0].clone()
+            sin_out = sin[0].clone()
+            cos_out[..., 1 : mrope_section[1] * 3 : 3] = cos[
+                1, ..., 1 : mrope_section[1] * 3 : 3
+            ]
+            sin_out[..., 1 : mrope_section[1] * 3 : 3] = sin[
+                1, ..., 1 : mrope_section[1] * 3 : 3
+            ]
+            cos_out[..., 2 : mrope_section[2] * 3 : 3] = cos[
+                2, ..., 2 : mrope_section[2] * 3 : 3
+            ]
+            sin_out[..., 2 : mrope_section[2] * 3 : 3] = sin[
+                2, ..., 2 : mrope_section[2] * 3 : 3
+            ]
+            cos, sin = cos_out, sin_out
+        else:
+            cos = torch.cat(
+                [m[i] for i, m in enumerate(cos.split(mrope_section, dim=-1))],
+                dim=-1,
+            )
+            sin = torch.cat(
+                [m[i] for i, m in enumerate(sin.split(mrope_section, dim=-1))],
+                dim=-1,
+            )
+    cos = cos.float()[:, None, :]
+    sin = sin.float()[:, None, :]
 
     def rope(x: torch.Tensor) -> torch.Tensor:
         x_rot, x_pass = x[..., :rotary_dim], x[..., rotary_dim:]
@@ -89,12 +119,14 @@ def _ref_qk_rmsnorm_rope_gate(
 @pytest.mark.parametrize("dtype", DTYPES)
 @pytest.mark.parametrize("seed", SEEDS)
 @pytest.mark.parametrize("num_tokens", NUM_TOKENS)
+@pytest.mark.parametrize("mrope_interleaved", [None, False, True])
 @torch.inference_mode()
 def test_fused_qk_norm_rope_gate_matches_reference(
     default_vllm_config,
     dtype: torch.dtype,
     seed: int,
     num_tokens: int,
+    mrope_interleaved: bool | None,
 ):
     device = torch.device("cuda", torch.accelerator.current_device_index())
     torch.set_default_device(device)
@@ -123,7 +155,18 @@ def test_fused_qk_norm_rope_gate_matches_reference(
         is_neox_style=True,
         dtype=dtype,
     ).to(device)
-    positions = torch.arange(num_tokens, dtype=torch.long, device=device)
+    if mrope_interleaved is None:
+        positions = torch.arange(num_tokens, dtype=torch.long, device=device)
+        mrope_section = None
+    else:
+        positions = torch.stack(
+            [
+                torch.arange(num_tokens, dtype=torch.long, device=device),
+                torch.arange(num_tokens, dtype=torch.long, device=device) + 17,
+                torch.arange(num_tokens, dtype=torch.long, device=device) + 31,
+            ]
+        )
+        mrope_section = [11, 11, 10]
 
     q_ref, k_ref, gate_ref = _ref_qk_rmsnorm_rope_gate(
         q_gate,
@@ -137,6 +180,8 @@ def test_fused_qk_norm_rope_gate_matches_reference(
         NUM_KV_HEADS,
         HEAD_DIM,
         ROTARY_DIM,
+        mrope_section,
+        bool(mrope_interleaved),
     )
     q_out, k_out, gate_out = fused_qk_rmsnorm_rope_gate(
         q_gate,
@@ -150,6 +195,8 @@ def test_fused_qk_norm_rope_gate_matches_reference(
         NUM_KV_HEADS,
         HEAD_DIM,
         ROTARY_DIM,
+        mrope_section=mrope_section,
+        mrope_interleaved=bool(mrope_interleaved),
     )
 
     atol, rtol = 2e-3, 5e-3

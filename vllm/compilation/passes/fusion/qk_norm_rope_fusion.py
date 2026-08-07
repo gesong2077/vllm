@@ -105,7 +105,18 @@ class QkNormRopePattern:
         *process_fx_fns: Callable[[fx.GraphModule], None],
     ) -> Callable[P, fx.GraphModule]:
         def wrapped(*args: P.args, **kwargs: P.kwargs) -> fx.GraphModule:
-            gm = trace_fn(*args, **kwargs)
+            try:
+                gm = trace_fn(*args, **kwargs)
+            except ValueError as exc:
+                # register_replacement retraces a candidate with the real
+                # program shapes before accepting it.  Models with
+                # heterogeneous attention layouts (for example, different
+                # local/global head dimensions) can therefore present a QKV
+                # width that does not belong to this particular pattern.
+                # PyTorch treats RuntimeError as a normal pattern miss but
+                # lets ValueError from split_with_sizes escape and abort the
+                # whole compilation.  Normalize that shape mismatch here.
+                raise RuntimeError("QK Norm+RoPE pattern shape mismatch") from exc
             for process_fx in process_fx_fns:
                 process_fx(gm)
 
@@ -217,6 +228,9 @@ class QKNormRoPEFusionPass(VllmPatternMatcherPass):
             )
             return
 
+        # Register every distinct attention layout.  Most decoder models use
+        # one layout throughout, but hybrid local/global architectures can
+        # vary head_dim and the number of KV heads between layers.
         attn_layers: dict[str, Attention] = get_layers_from_vllm_config(
             config, Attention
         )
@@ -225,7 +239,6 @@ class QKNormRoPEFusionPass(VllmPatternMatcherPass):
                 "QK Norm+RoPE fusion enabled, but no Attention layers were discovered."
             )
             return
-
         for layer in attn_layers.values():
             if layer.head_size not in SUPPORTED_FUSED_QK_NORM_ROPE_HEAD_DIMS:
                 logger.warning_once(
@@ -259,7 +272,6 @@ class QKNormRoPEFusionPass(VllmPatternMatcherPass):
                             num_kv_heads=num_kv_heads,
                             eps=epsilon,
                             is_neox=neox,
-                            rope_flashinfer=rope_flashinfer,
                         ).register(self.patterns)
 
         self.dump_patterns(config, self.patterns)

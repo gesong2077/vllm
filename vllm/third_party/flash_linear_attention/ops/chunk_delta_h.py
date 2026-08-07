@@ -8,6 +8,8 @@
 # Copyright (c) 2023-2025, Songlin Yang, Yu Zhang
 # ruff: noqa: E501
 
+import importlib
+
 import torch
 
 from vllm.triton_utils import tl, triton
@@ -17,8 +19,47 @@ from .op import exp, exp2
 from .utils import FLA_CHUNK_SIZE, use_cuda_graph
 
 NUM_WARPS = [2, 4, 8, 16]
-# Triton's AMD backend fails to lower this kernel with num_stages=4.
-_CHUNK_DELTA_H_NUM_STAGES = [2, 3] if torch.version.hip else [2, 3, 4]
+_IS_GFX12X = bool(torch.version.hip) and importlib.import_module(
+    "vllm.platforms.rocm"
+).on_gfx12x()
+
+# Triton's AMD backend fails to lower this kernel with num_stages=4. On
+# gfx12xx, stage=3 additionally requires 69--74 KiB LDS for BV=32/64, above
+# the 64 KiB hardware limit. Measured Qwen TP2 shapes select stage=2, while
+# stage=1 remains useful for some BV=64 shapes.
+if torch.version.hip:
+    _CHUNK_DELTA_H_NUM_STAGES = [1, 2] if _IS_GFX12X else [2, 3]
+else:
+    _CHUNK_DELTA_H_NUM_STAGES = [2, 3, 4]
+
+
+def _prune_chunk_delta_h_configs(configs, named_args, **kwargs):
+    """Use measured Qwen TP2 configs on gfx12 without warmup bias.
+
+    ``T`` is intentionally not specialized by the kernel. Previously it was
+    also absent from the autotune key, so a T=1 graph warmup selected a config
+    that was then reused by long prefill. The explicit bucket keeps those two
+    regimes separate. For the exact Qwen3.x TP2 shape, prune to the measured
+    winner so the first real request does not spend seconds benchmarking.
+    """
+    args = {**named_args, **kwargs}
+    if not _IS_GFX12X:
+        return configs
+    if not (
+        args["H"] == 24
+        and args["K"] == 128
+        and args["V"] == 128
+        and args["BT"] == 64
+    ):
+        return configs
+    target_stages = 1 if args["T_BUCKET"] == 0 else 2
+    return [
+        config
+        for config in configs
+        if config.kwargs["BV"] == 32
+        and config.num_warps == 4
+        and config.num_stages == target_stages
+    ]
 
 
 @triton.heuristics(
@@ -38,7 +79,8 @@ _CHUNK_DELTA_H_NUM_STAGES = [2, 3] if torch.version.hip else [2, 3, 4]
         for num_stages in _CHUNK_DELTA_H_NUM_STAGES
         for BV in [32, 64]
     ],
-    key=["H", "K", "V", "BT"],
+    key=["H", "K", "V", "BT", "T_BUCKET"],
+    prune_configs_by={"early_config_prune": _prune_chunk_delta_h_configs},
     use_cuda_graph=use_cuda_graph,
 )
 @triton.jit(do_not_specialize=["T"])
@@ -60,6 +102,7 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
     K: tl.constexpr,
     V: tl.constexpr,
     BT: tl.constexpr,
+    T_BUCKET: tl.constexpr,
     BV: tl.constexpr,
     USE_G: tl.constexpr,
     USE_GK: tl.constexpr,
@@ -377,6 +420,7 @@ def chunk_gated_delta_rule_fwd_h(
         K=K,
         V=V,
         BT=BT,
+        T_BUCKET=0 if T <= FLA_CHUNK_SIZE else 1,
         USE_EXP2=use_exp2,
     )
     return h, v_new, final_state

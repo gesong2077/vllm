@@ -11,6 +11,9 @@ from tests.utils import TestFP8Layer, has_module_attribute, multi_gpu_test
 from vllm._aiter_ops import IS_AITER_FOUND, rocm_aiter_ops
 from vllm._custom_ops import cutlass_scaled_fp4_mm, scaled_fp4_quant
 from vllm.compilation.passes.fusion.allreduce_rms_fusion import (
+    AiterAllreduceFusedAddRMSNormDeadResidualPattern,
+    AiterAllreduceFusedAddRMSNormGroupQuantFP8DeadResidualPattern,
+    AiterAllreduceFusedAddRMSNormGroupQuantWithAllreduceOutputPattern,
     AllReduceFusionPass,
     RocmAiterAllReduceFusionPass,
     _select_flashinfer_allreduce_use_oneshot,
@@ -39,7 +42,9 @@ from vllm.distributed.parallel_state import (
     initialize_model_parallel,
 )
 from vllm.model_executor.layers.layernorm import GemmaRMSNorm, RMSNorm
+from vllm.model_executor.layers.quantization.input_quant_fp8 import QuantFP8
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    GroupShape,
     kFp8StaticTensorSym,
 )
 from vllm.platforms import current_platform
@@ -76,6 +81,150 @@ def test_select_flashinfer_allreduce_use_oneshot(
         )
         is expected
     )
+
+
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm-only custom op")
+@pytest.mark.skipif(not IS_AITER_FOUND, reason="aiter is not found")
+def test_rocm_aiter_group_quant_allreduce_output_fake(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Validate the functional schema and fake outputs without a GPU launch."""
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    with monkeypatch.context() as m:
+        m.setenv("VLLM_ROCM_USE_AITER", "1")
+        m.setenv("VLLM_ROCM_USE_AITER_FUSED_AR_RMS", "1")
+        rocm_aiter_ops.refresh_env_variables()
+
+    assert AiterCustomAllreduce.build_supports_per_group_quant_allreduce_output()
+    op = (
+        rocm_aiter_ops.get_fused_allreduce_rmsnorm_quant_per_group_into_allreduce_out_op()  # noqa: E501
+    )
+    residual_arg = op._schema.arguments[1]
+    assert residual_arg.name == "residual"
+    assert residual_arg.alias_info is None
+    allreduce_output_arg = op._schema.arguments[3]
+    assert allreduce_output_arg.name == "allreduce_output"
+    assert allreduce_output_arg.alias_info is not None
+    assert allreduce_output_arg.alias_info.is_write
+
+    with FakeTensorMode():
+        input_ = torch.empty((5, 128), dtype=torch.bfloat16)
+        residual = torch.empty_like(input_)
+        weight = torch.empty((128,), dtype=torch.bfloat16)
+        allreduce_out = torch.empty_like(input_)
+        quant, residual_out, scale = op(
+            input_, residual, weight, allreduce_out, 1e-6, 128
+        )
+        assert quant.shape == input_.shape
+        assert quant.dtype == current_platform.fp8_dtype()
+        assert residual_out.shape == residual.shape
+        assert residual_out.dtype == residual.dtype
+        assert scale.shape == (5, 1)
+        assert scale.dtype == torch.float32
+        assert allreduce_out.shape == input_.shape
+        assert allreduce_out.dtype == input_.dtype
+
+
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm-only AITER ABI")
+@pytest.mark.skipif(not IS_AITER_FOUND, reason="aiter is not found")
+def test_rocm_aiter_group_quant_allreduce_output_rejects_stale_so(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """A newer Python wrapper must not enable a stale native extension."""
+    from types import SimpleNamespace
+
+    from aiter.jit import core as aiter_jit_core
+
+    def stale_native_op():
+        pass
+
+    stale_native_op.__doc__ = (
+        "fused_allreduce_rmsnorm_quant_per_group(..., bf16_out_ptr=0)"
+    )
+    stale_module = SimpleNamespace(
+        fused_allreduce_rmsnorm_quant_per_group=stale_native_op
+    )
+    monkeypatch.setattr(aiter_jit_core, "get_module", lambda _: stale_module)
+
+    assert not (
+        AiterCustomAllreduce.build_supports_per_group_quant_allreduce_output()
+    )
+
+
+def test_qwen_allreduce_output_extra_check_is_strict():
+    """Only a single copy(independent_output, AR) fan-out is eligible."""
+    from types import SimpleNamespace
+
+    def make_match(copy_to_residual: bool, keep_copy_result: bool = False):
+        graph = torch.fx.Graph()
+        residual = graph.placeholder("residual")
+        other = graph.placeholder("other")
+        input_ = graph.placeholder("input")
+        allreduce = graph.call_function(
+            torch.ops.vllm.all_reduce.default, (input_, "tp:0")
+        )
+        norm = graph.call_function(torch.ops.aten.add.Tensor, (allreduce, residual))
+        destination = residual if copy_to_residual else other
+        copy = graph.call_function(
+            torch.ops.aten.copy_.default, (destination, allreduce)
+        )
+        if keep_copy_result:
+            graph.output((norm, copy))
+        else:
+            graph.output(norm)
+        return SimpleNamespace(
+            nodes=[allreduce, norm],
+            kwargs={
+                "residual": residual,
+                "input_": input_,
+                "norm_weight": graph.placeholder("weight"),
+                "allreduce_output": destination,
+            },
+        )
+
+    extra_check = (
+        AiterAllreduceFusedAddRMSNormGroupQuantWithAllreduceOutputPattern.extra_check
+    )
+    assert extra_check(make_match(copy_to_residual=False))
+    assert not extra_check(make_match(copy_to_residual=True))
+    assert not extra_check(make_match(copy_to_residual=False, keep_copy_result=True))
+
+
+def test_aiter_dead_residual_extra_check_is_strict():
+    """Dead-residual variants must reject any residual tuple-item user."""
+    import operator
+    from types import SimpleNamespace
+
+    def make_match(*, residual_is_live: bool, non_norm_node: bool = False):
+        graph = torch.fx.Graph()
+        input_ = graph.placeholder("input")
+        residual = graph.placeholder("residual")
+        weight = graph.placeholder("weight")
+        fused = graph.call_function(
+            torch.ops.vllm_ir.fused_add_rms_norm.default,
+            (input_, residual, weight, 1e-6),
+        )
+        rms = graph.call_function(operator.getitem, (fused, 0))
+        nodes = [fused, rms]
+        if residual_is_live:
+            residual_out = graph.call_function(operator.getitem, (fused, 1))
+            nodes.append(residual_out)
+        if non_norm_node:
+            graph.call_function(torch.ops.aten.relu.default, (fused,))
+        graph.output(rms)
+        return SimpleNamespace(nodes=nodes)
+
+    checks = (
+        AiterAllreduceFusedAddRMSNormDeadResidualPattern.extra_check,
+        AiterAllreduceFusedAddRMSNormGroupQuantFP8DeadResidualPattern.extra_check,
+    )
+    for extra_check in checks:
+        assert extra_check(make_match(residual_is_live=False))
+        assert not extra_check(make_match(residual_is_live=True))
+        assert not extra_check(
+            make_match(residual_is_live=False, non_norm_node=True)
+        )
 
 
 class TestAllReduceRMSNormModel(torch.nn.Module):
@@ -250,12 +399,18 @@ class TestAiterAllReduceRMSNormGroupQuantFP8Model(torch.nn.Module):
     * ``norm[0]``: ``all_reduce -> rms_norm -> group_fp8_quant`` (no residual)
       -> ``AiterAllreduceFusedRMSNormGroupQuantFP8Pattern``
     * ``norm[1]``: ``all_reduce -> fused_add_rms_norm -> group_fp8_quant``
-      (single ``rms`` consumer)
-      -> ``AiterAllreduceFusedAddRMSNormGroupQuantFP8Pattern``
-    * ``norm[2..3]``: ``all_reduce -> fused_add_rms_norm
+      (single ``rms`` consumer). On gfx12, the reduced value is additionally
+      copied to a row-parallel output buffer, exercising
+      ``AiterAllreduceFusedAddRMSNormGroupQuantWithAllreduceOutputPattern``;
+      elsewhere it exercises
+      ``AiterAllreduceFusedAddRMSNormGroupQuantFP8Pattern``.
+    * ``norm[2]``: ``all_reduce -> fused_add_rms_norm
       -> (group_fp8_quant + rocm_unquantized_gemm)`` (two ``rms`` consumers,
       modeling the DSv3.2 indexer fan-out)
       -> ``AiterAllreduceFusedAddRMSNormGroupQuantWithIndexerPattern``
+    * ``norm[3]``: ``all_reduce -> fused_add_rms_norm -> group_fp8_quant``
+      with a dead residual tuple item
+      -> ``AiterAllreduceFusedAddRMSNormGroupQuantFP8DeadResidualPattern``
 
     The chain feeds the next AllReduce by dequantizing the FP8 output (FP8
     cast back to bf16 multiplied by the per-group scale), which is enough to
@@ -273,16 +428,27 @@ class TestAiterAllReduceRMSNormGroupQuantFP8Model(torch.nn.Module):
         eps=1e-6,
         dtype: torch.dtype = torch.bfloat16,
         use_triton_quant: bool = False,
+        copy_allreduce_output: bool = False,
     ):
         super().__init__()
         self.hidden_size = hidden_size
         self.eps = eps
         self.use_triton_quant = use_triton_quant
+        self.copy_allreduce_output = copy_allreduce_output
         assert hidden_size % self.quant_group_size == 0, (
             f"hidden_size ({hidden_size}) must be a multiple of "
             f"quant_group_size ({self.quant_group_size}) for per-group FP8 quant"
         )
-        self.norm = [RMSNorm(hidden_size, eps) for _ in range(4)]
+        # Qwen3.6 uses the additive-weight (Gemma-style) norm.  Its fused-add
+        # path emits the functional IR overload, matching the real model where
+        # the AR result legitimately remains live for the later output copy.
+        norm_cls = GemmaRMSNorm if copy_allreduce_output else RMSNorm
+        self.norm = [norm_cls(hidden_size, eps) for _ in range(4)]
+        self.native_group_quant = QuantFP8(
+            static=False,
+            group_shape=GroupShape(1, self.quant_group_size),
+            compile_native=False,
+        )
         self.w = [torch.rand(hidden_size, hidden_size, dtype=dtype) for _ in range(3)]
         self.indexer_w = [
             torch.rand(self.indexer_out_dim, hidden_size, dtype=dtype) for _ in range(2)
@@ -290,9 +456,10 @@ class TestAiterAllReduceRMSNormGroupQuantFP8Model(torch.nn.Module):
 
     def _group_quant(self, rms: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         if self.use_triton_quant:
-            return torch.ops.vllm.triton_per_token_group_quant_fp8(
-                rms, self.quant_group_size
-            )
+            # Despite the historical parameter name, this branch exercises
+            # QuantFP8's native ROCm path. It emits the auto-functionalized
+            # ``_C.per_token_group_fp8_quant`` producer used by Qwen3.6.
+            return self.native_group_quant(rms)
         return torch.ops.vllm.rocm_aiter_group_fp8_quant.default(
             rms, self.quant_group_size
         )
@@ -306,9 +473,10 @@ class TestAiterAllReduceRMSNormGroupQuantFP8Model(torch.nn.Module):
         s_full = s.repeat_interleave(self.quant_group_size, dim=-1).to(ref.dtype)
         return q.to(ref.dtype) * s_full
 
-    def forward(self, hidden_states):
+    def forward(self, hidden_states, allreduce_output=None):
         z = torch.relu(hidden_states)
-        x = resid = tensor_model_parallel_all_reduce(z)
+        x = tensor_model_parallel_all_reduce(z)
+        resid = x
         rms = self.norm[0](x)
         q0, s0 = self._group_quant(rms)
         y = self._dequantize_to_bf16(q0, s0, rms)
@@ -317,6 +485,10 @@ class TestAiterAllReduceRMSNormGroupQuantFP8Model(torch.nn.Module):
         x2 = tensor_model_parallel_all_reduce(z2)
         rms2, resid = self.norm[1](x2, resid)
         q1, s1 = self._group_quant(rms2)
+        if self.copy_allreduce_output:
+            assert allreduce_output is not None
+            # Match Qwen's independent row-parallel output buffer fan-out.
+            torch.ops.aten.copy_.default(allreduce_output, x2)
         y2 = self._dequantize_to_bf16(q1, s1, rms2)
 
         z3 = torch.mm(y2, self.w[1])
@@ -331,22 +503,35 @@ class TestAiterAllReduceRMSNormGroupQuantFP8Model(torch.nn.Module):
         x4 = tensor_model_parallel_all_reduce(z4)
         rms4, resid = self.norm[3](x4, resid)
         q3, s3 = self._group_quant(rms4)
-        # Second consumer of ``rms4``: forces the with-indexer pattern.
-        idx3 = torch.ops.vllm.rocm_unquantized_gemm(rms4, self.indexer_w[1], None)
         y4 = self._dequantize_to_bf16(q3, s3, rms4)
-        return y4, idx2, idx3
+        if self.copy_allreduce_output:
+            return y4, idx2, allreduce_output
+        return y4, idx2
 
     def ops_in_model_before(self):
-        return [
+        ops = [
             torch.ops.vllm.all_reduce.default,
             (
-                torch.ops.vllm.triton_per_token_group_quant_fp8.default
+                torch.ops._C.per_token_group_fp8_quant.default
                 if self.use_triton_quant
                 else torch.ops.vllm.rocm_aiter_group_fp8_quant.default
             ),
         ]
+        if self.copy_allreduce_output:
+            ops.append(torch.ops.aten.copy_.default)
+        return ops
 
     def ops_in_model_after(self):
+        if self.copy_allreduce_output:
+            # In the Qwen/Gemma-norm graph the first AllReduce value remains
+            # live as the residual for the next layer, so it selects the BF16
+            # mirror variant.  The independent row-parallel buffer selects the
+            # direct AllReduce-output variant. No plain three-output instance
+            # is expected in this graph.
+            return [
+                rocm_aiter_ops.get_fused_allreduce_rmsnorm_quant_per_group_with_bf16_norm_op(),  # noqa: E501
+                rocm_aiter_ops.get_fused_allreduce_rmsnorm_quant_per_group_into_allreduce_out_op()  # noqa: E501
+            ]
         return [
             rocm_aiter_ops.get_fused_allreduce_rmsnorm_quant_per_group_op(),
             rocm_aiter_ops.get_fused_allreduce_rmsnorm_quant_per_group_with_bf16_norm_op(),  # noqa: E501
@@ -647,7 +832,7 @@ def all_reduce_fusion_pass_on_test_model(
 
 @multi_gpu_test(num_gpus=2)
 @pytest.mark.parametrize("use_triton_quant", [True, False])
-@pytest.mark.parametrize("batch_size", [8])
+@pytest.mark.parametrize("batch_size", [1])
 @pytest.mark.parametrize("seq_len", [8])
 @pytest.mark.parametrize("hidden_size", [128])
 @pytest.mark.parametrize("dtype", [torch.bfloat16])
@@ -669,25 +854,44 @@ def test_rocm_aiter_all_reduce_rmsnorm_group_quant_fp8_fusion_pass_replace(
     """Sibling of ``test_all_reduce_fusion_pass_replace`` for the new
     ROCm AITER AR+RMS+per-group-FP8-quant fusion patterns.
 
-    Validates the three new ``VllmPatternReplacement`` patterns added to
+    Validates the per-group ``VllmPatternReplacement`` patterns added to
     ``RocmAiterAllReduceFusionPass``:
 
     * ``AiterAllreduceFusedRMSNormGroupQuantFP8Pattern`` (no-residual)
     * ``AiterAllreduceFusedAddRMSNormGroupQuantFP8Pattern`` (with-residual,
       single ``rms`` consumer)
+    * ``AiterAllreduceFusedAddRMSNormGroupQuantWithAllreduceOutputPattern``
+      (gfx12 Qwen row-parallel output-buffer fan-out)
     * ``AiterAllreduceFusedAddRMSNormGroupQuantWithIndexerPattern`` (with-
-      residual, DSv3.2 indexer fan-out; parametrized over both
-      ``triton_per_token_group_quant_fp8`` and ``rocm_aiter_group_fp8_quant``
+      residual, DSv3.2 indexer fan-out; parametrized over native
+      ``_C.per_token_group_fp8_quant`` and ``rocm_aiter_group_fp8_quant``
       producers).
     """
+    from vllm.platforms.rocm import on_gfx12x
+
+    gfx12 = on_gfx12x()
+    if gfx12 and not use_triton_quant:
+        pytest.skip("gfx12 production fusion matches the native quantizer")
+
     with monkeypatch.context() as m:
         m.setenv("VLLM_ROCM_USE_AITER", "1")
+        if gfx12:
+            m.setenv("VLLM_ROCM_USE_AITER_CUSTOM_AR", "0")
+            m.setenv("VLLM_ROCM_USE_AITER_FUSED_AR_RMS", "1")
         rocm_aiter_ops.refresh_env_variables()
 
     if not AiterCustomAllreduce.build_supports_per_group_quant():
         pytest.skip(
             "aiter build is missing 'fused_ar_rms_per_group_quant' (needs "
             "ROCm/aiter PR #2823); the new patterns aren't registered."
+        )
+    if (
+        gfx12
+        and not AiterCustomAllreduce.build_supports_per_group_quant_allreduce_output()
+    ):
+        pytest.skip(
+            "gfx12 AITER build is missing the row-parallel allreduce_output "
+            "capability"
         )
 
     num_processes = 2
@@ -731,6 +935,9 @@ def rocm_aiter_group_quant_fusion_pass_on_test_model(
     torch.set_default_device(device)
     torch.set_default_dtype(dtype)
 
+    from vllm.platforms.rocm import on_gfx12x
+
+    gfx12 = on_gfx12x()
     update_environment_variables(
         {
             "RANK": str(local_rank),
@@ -739,7 +946,8 @@ def rocm_aiter_group_quant_fusion_pass_on_test_model(
             "MASTER_ADDR": "localhost",
             "MASTER_PORT": "12345",
             "VLLM_ROCM_USE_AITER": "1",
-            "VLLM_ROCM_USE_AITER_CUSTOM_AR": "1",
+            "VLLM_ROCM_USE_AITER_CUSTOM_AR": "0" if gfx12 else "1",
+            "VLLM_ROCM_USE_AITER_FUSED_AR_RMS": "1" if gfx12 else "0",
         }
     )
     rocm_aiter_ops.refresh_env_variables()
@@ -749,11 +957,8 @@ def rocm_aiter_group_quant_fusion_pass_on_test_model(
     custom_ops = []
     if enable_rms_norm_custom_op:
         custom_ops.append("+rms_norm")
-    # ``triton_per_token_group_quant_fp8`` is emitted by ``QuantFP8.forward_hip``
-    # only when QuantFP8 is enabled as a custom op (and ``use_triton=True`` at
-    # the call site). The patterns in this PR are robust to both Triton and
-    # rocm_aiter forms; we always enable +quant_fp8 so the matcher's example
-    # trace finds the same form the test model uses.
+    # Enable QuantFP8 as a custom op so its graph contains the same
+    # auto-functionalized native group-quant producer as the Qwen model.
     custom_ops.append("+quant_fp8")
 
     vllm_config = VllmConfig(
@@ -784,24 +989,41 @@ def rocm_aiter_group_quant_fusion_pass_on_test_model(
 
         token_num = batch_size * seq_len
         model = test_model_cls(
-            hidden_size, token_num, dtype=dtype, use_triton_quant=use_triton_quant
+            hidden_size,
+            token_num,
+            dtype=dtype,
+            use_triton_quant=use_triton_quant,
+            copy_allreduce_output=gfx12,
         )
 
         hidden_states = torch.randn((token_num, hidden_size), requires_grad=False)
+        compile_allreduce_output = (
+            torch.randn_like(hidden_states) if gfx12 else None
+        )
 
         compiled_model = torch.compile(model, backend=backend)
-        compiled_model(hidden_states)
+        compiled_model(hidden_states, compile_allreduce_output)
 
-        results_unfused = model(hidden_states)
-        results_fused = compiled_model(hidden_states)
-        # The fused per-group AR+RMS+QUANT op is bit-equivalent to the unfused
-        # chain modulo the small AllReduce + RMSNorm reordering inside aiter.
-        # Per-group FP8 quant introduces step noise <=1 per group; use the
-        # same tolerance as the sibling FP8 static test.
-        torch.testing.assert_close(results_unfused, results_fused, atol=1e-2, rtol=1e-2)
+        residual_seed = torch.randn_like(hidden_states) if gfx12 else None
+        unfused_allreduce_output = residual_seed.clone() if gfx12 else None
+        fused_allreduce_output = residual_seed.clone() if gfx12 else None
+        results_unfused = model(hidden_states, unfused_allreduce_output)
+        results_fused = compiled_model(hidden_states, fused_allreduce_output)
+        # The fused path can pick a neighboring FP8 bin because its reduction
+        # order differs. Check the dequantized result using the same relative
+        # L2 bound as the dedicated random/dynamic/zero-group benchmark.
+        for unfused, fused in zip(results_unfused, results_fused):
+            assert torch.isfinite(fused).all()
+            rel_l2 = (
+                (unfused.float() - fused.float()).norm()
+                / unfused.float().norm().clamp_min(1e-12)
+            )
+            assert rel_l2 <= 3e-2, f"{rel_l2=}"
 
-        # Four pattern firings: norm[0] (no-add quant), norm[1] (add quant,
-        # single ``rms`` consumer), norm[2..3] (add quant + indexer fan-out).
+        # Four pattern firings: the AR+RMS path whose AllReduce value remains
+        # live as the following residual, the row-parallel AR-output fan-out,
+        # one add-quant/indexer fan-out, and the final add-quant boundary whose
+        # residual tuple item is dead.
         assert all_reduce_fusion_pass.matched_count == 4, (
             f"{all_reduce_fusion_pass.matched_count=}"
         )

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import contextlib
+import operator
 from importlib.util import find_spec
 from types import ModuleType
 from typing import Any
@@ -12,6 +13,7 @@ from torch._higher_order_ops.auto_functionalize import auto_functionalized
 from torch._inductor.pattern_matcher import PatternMatcherPass
 
 import vllm.ir.ops
+import vllm.envs as envs
 from vllm._aiter_ops import rocm_aiter_ops
 from vllm.compilation.passes.fusion.rms_quant_fusion import (
     _rms_input_weight_dtype_match,
@@ -28,6 +30,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     GroupShape,
     QuantKey,
     ScaleDesc,
+    kFp8DynamicTokenSym,
     kFp8StaticTensorSym,
 )
 from vllm.platforms import current_platform
@@ -1235,6 +1238,89 @@ class AiterAllreduceFusedAddRMSNormPattern(BasePattern, VllmPatternReplacement):
         return _replacement
 
 
+class _AiterDeadFusedAddRMSNormResidualCheck:
+    """Only match a fused-add norm whose residual tuple item was eliminated.
+
+    AOTAutograd removes ``getitem(fused_add_rms_norm, 1)`` when the residual
+    carry is dead at a graph boundary.  The regular AITER patterns deliberately
+    return that tuple item, so their traced pattern requires two users on the
+    IR norm node and cannot match this one-user form.  Keep an explicit check
+    here as a second line of defense: replacing a live residual would silently
+    break the layer-to-layer residual stream.
+    """
+
+    @staticmethod
+    def extra_check(match: pm.Match) -> bool:
+        fused_nodes = [
+            node
+            for node in match.nodes
+            if node.target == _IR_FUSED_ADD_RMS_NORM_OP
+        ]
+        if len(fused_nodes) != 1:
+            return False
+
+        fused = fused_nodes[0]
+        return bool(fused.users) and all(
+            user.target == operator.getitem
+            and len(user.args) == 2
+            and user.args[1] == 0
+            for user in fused.users
+        )
+
+
+class AiterAllreduceFusedAddRMSNormDeadResidualPattern(
+    _AiterDeadFusedAddRMSNormResidualCheck,
+    BasePattern,
+    VllmPatternReplacement,
+):
+    """Fuse final-boundary AllReduce + add-RMSNorm with a dead residual."""
+
+    def __init__(
+        self,
+        epsilon: float,
+        dtype: torch.dtype,
+        device: str | None,
+    ) -> None:
+        super().__init__(dtype, device)
+        self.epsilon = epsilon
+        self.FUSED_AR_RMSNORM_OP = rocm_aiter_ops.get_fused_allreduce_rmsnorm_op()
+
+    def get_inputs(self) -> list[torch.Tensor]:
+        return [self.empty(5, 16), self.empty(5, 16), self.empty(16)]
+
+    @property
+    def pattern(self):
+        def _pattern(
+            residual: torch.Tensor,
+            input: torch.Tensor,
+            weight: torch.Tensor,
+        ) -> torch.Tensor:
+            allreduce_output = tensor_model_parallel_all_reduce(input)
+            rms, _ = vllm.ir.ops.fused_add_rms_norm(
+                allreduce_output, residual, weight, self.epsilon
+            )
+            return rms
+
+        return _pattern
+
+    @property
+    def replacement(self):
+        def _replacement(
+            residual: torch.Tensor,
+            input: torch.Tensor,
+            weight: torch.Tensor,
+        ) -> torch.Tensor:
+            result = self.FUSED_AR_RMSNORM_OP(
+                input_=input,
+                residual=residual,
+                weight=weight.to(input.dtype),
+                epsilon=self.epsilon,
+            )
+            return result[0]
+
+        return _replacement
+
+
 class AiterAllreduceFusedRMSNormGroupQuantFP8Pattern(
     BasePattern, VllmPatternReplacement
 ):
@@ -1260,6 +1346,7 @@ class AiterAllreduceFusedRMSNormGroupQuantFP8Pattern(
         dtype: torch.dtype,
         device: str | None,
         group_size: int = 128,
+        match_rocm_aiter_quant: bool = True,
     ) -> None:
         super().__init__(dtype, device)
         self.epsilon = epsilon
@@ -1275,7 +1362,7 @@ class AiterAllreduceFusedRMSNormGroupQuantFP8Pattern(
                 scale=ScaleDesc(torch.float32, False, GroupShape(1, group_size)),
                 symmetric=True,
             ),
-            match_rocm_aiter=True,
+            match_rocm_aiter=match_rocm_aiter_quant,
         )
 
     def get_inputs(self) -> list[torch.Tensor]:
@@ -1316,6 +1403,71 @@ class AiterAllreduceFusedRMSNormGroupQuantFP8Pattern(
         return _replacement
 
 
+class AiterAllreduceFusedAddRMSNormTokenQuantFP8Pattern(
+    BasePattern, VllmPatternReplacement
+):
+    """Fuse AR + residual add + RMSNorm + dynamic per-token FP8 quant.
+
+    Dense FP8 checkpoints such as Gemma use one scale per activation row.
+    Without this pattern the less-specific AR+RMS replacement consumes the
+    all-reduce first and leaves 120 standalone norm/quant launches per Gemma
+    decode token.
+    """
+
+    def __init__(
+        self,
+        epsilon: float,
+        dtype: torch.dtype,
+        device: str | None,
+        match_rocm_aiter_quant: bool = False,
+    ) -> None:
+        super().__init__(dtype, device)
+        self.epsilon = epsilon
+        self.FUSED_AR_RMS_QUANT_OP = (
+            rocm_aiter_ops.get_fused_allreduce_rmsnorm_quant_per_token_op()
+        )
+        self.quant_matcher = MatcherQuantFP8(
+            kFp8DynamicTokenSym,
+            match_rocm_aiter=match_rocm_aiter_quant,
+        )
+
+    def get_inputs(self) -> list[torch.Tensor]:
+        return [self.empty(5, 16), self.empty(5, 16), self.empty(16)]
+
+    @property
+    def pattern(self):
+        def _pattern(
+            residual: torch.Tensor,
+            input: torch.Tensor,
+            weight: torch.Tensor,
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            allreduce_output = tensor_model_parallel_all_reduce(input)
+            rms, residual_out = vllm.ir.ops.fused_add_rms_norm(
+                allreduce_output, residual, weight, self.epsilon
+            )
+            quant, scale = self.quant_matcher(rms)
+            return quant, scale, residual_out
+
+        return _pattern
+
+    @property
+    def replacement(self):
+        def _replacement(
+            residual: torch.Tensor,
+            input: torch.Tensor,
+            weight: torch.Tensor,
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            result = self.FUSED_AR_RMS_QUANT_OP(
+                input_=input,
+                residual=residual,
+                weight=weight.to(input.dtype),
+                epsilon=self.epsilon,
+            )
+            return result[0], result[2], result[1]
+
+        return _replacement
+
+
 class AiterAllreduceFusedAddRMSNormGroupQuantFP8Pattern(
     BasePattern, VllmPatternReplacement
 ):
@@ -1332,6 +1484,7 @@ class AiterAllreduceFusedAddRMSNormGroupQuantFP8Pattern(
         dtype: torch.dtype,
         device: str | None,
         group_size: int = 128,
+        match_rocm_aiter_quant: bool = True,
     ) -> None:
         super().__init__(dtype, device)
         self.epsilon = epsilon
@@ -1347,7 +1500,7 @@ class AiterAllreduceFusedAddRMSNormGroupQuantFP8Pattern(
                 scale=ScaleDesc(torch.float32, False, GroupShape(1, group_size)),
                 symmetric=True,
             ),
-            match_rocm_aiter=True,
+            match_rocm_aiter=match_rocm_aiter_quant,
         )
 
     def get_inputs(self) -> list[torch.Tensor]:
@@ -1394,6 +1547,477 @@ class AiterAllreduceFusedAddRMSNormGroupQuantFP8Pattern(
         return _replacement
 
 
+class AiterAllreduceFusedAddRMSNormGroupQuantFP8DeadResidualPattern(
+    _AiterDeadFusedAddRMSNormResidualCheck,
+    BasePattern,
+    VllmPatternReplacement,
+):
+    """Fuse AR + add-RMSNorm + group-FP8 when residual_out is dead.
+
+    This is the graph-boundary counterpart of
+    ``AiterAllreduceFusedAddRMSNormGroupQuantFP8Pattern``.  It returns only
+    quantized activations and scales, allowing the traced pattern to require
+    the one-user ``fused_add_rms_norm`` form emitted by AOTAutograd.
+    """
+
+    def __init__(
+        self,
+        epsilon: float,
+        dtype: torch.dtype,
+        device: str | None,
+        group_size: int = 128,
+        match_rocm_aiter_quant: bool = True,
+    ) -> None:
+        super().__init__(dtype, device)
+        self.epsilon = epsilon
+        self.group_size = group_size
+        self.FUSED_AR_RMS_QUANT_OP = (
+            rocm_aiter_ops.get_fused_allreduce_rmsnorm_quant_per_group_op()
+        )
+        self.quant_matcher = MatcherQuantFP8(
+            QuantKey(
+                dtype=current_platform.fp8_dtype(),
+                scale=ScaleDesc(
+                    torch.float32, False, GroupShape(1, group_size)
+                ),
+                symmetric=True,
+            ),
+            match_rocm_aiter=match_rocm_aiter_quant,
+        )
+
+    def get_inputs(self) -> list[torch.Tensor]:
+        return [
+            self.empty(5, self.group_size),
+            self.empty(5, self.group_size),
+            self.empty(self.group_size),
+        ]
+
+    @property
+    def pattern(self):
+        def _pattern(
+            residual: torch.Tensor,
+            input: torch.Tensor,
+            weight: torch.Tensor,
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            allreduce_output = tensor_model_parallel_all_reduce(input)
+            rms, _ = vllm.ir.ops.fused_add_rms_norm(
+                allreduce_output, residual, weight, self.epsilon
+            )
+            return self.quant_matcher(rms)
+
+        return _pattern
+
+    @property
+    def replacement(self):
+        def _replacement(
+            residual: torch.Tensor,
+            input: torch.Tensor,
+            weight: torch.Tensor,
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            result = self.FUSED_AR_RMS_QUANT_OP(
+                input_=input,
+                residual=residual,
+                weight=weight.to(input.dtype),
+                epsilon=self.epsilon,
+                group_size=self.group_size,
+            )
+            return result[0], result[2]
+
+        return _replacement
+
+
+class AiterAllreduceFusedAddRMSNormGroupQuantWithAllreduceOutputPattern(
+    BasePattern, VllmPatternReplacement
+):
+    """Qwen row-parallel fan-out variant of the group-quant fusion.
+
+    Qwen's first row-parallel projection both feeds add-RMSNorm/group quant
+    and is copied into an independent row-parallel output buffer.
+    The extra ``copy_`` user prevents the single-output pattern above from
+    consuming the all-reduce. The pattern first exposes an exact AR mirror as
+    a fourth output. A follow-up FX rewrite consumes the external copy and
+    retargets the native epilogue directly to its proven-independent buffer.
+    """
+
+    def __init__(
+        self,
+        epsilon: float,
+        dtype: torch.dtype,
+        device: str | None,
+        group_size: int = 128,
+    ) -> None:
+        super().__init__(dtype, device)
+        self.epsilon = epsilon
+        self.group_size = group_size
+        self.FUSED_AR_RMS_QUANT_WITH_AR_OUT_OP = (
+            rocm_aiter_ops.get_fused_allreduce_rmsnorm_quant_per_group_with_allreduce_out_op()  # noqa: E501
+        )
+        self.quant_matcher = MatcherQuantFP8(
+            QuantKey(
+                dtype=current_platform.fp8_dtype(),
+                scale=ScaleDesc(torch.float32, False, GroupShape(1, group_size)),
+                symmetric=True,
+            ),
+            # Qwen3.6's gfx1201 graph uses the auto-functionalized native
+            # per-group quantizer at this site.
+            match_rocm_aiter=False,
+        )
+
+    def get_inputs(self) -> list[torch.Tensor]:
+        h = self.group_size
+        return [
+            self.empty(5, h),
+            self.empty(5, h),
+            self.empty(h),
+        ]
+
+    @property
+    def pattern(self):
+        eps = self.epsilon
+
+        def _pattern(
+            residual: torch.Tensor,
+            input_: torch.Tensor,
+            norm_weight: torch.Tensor,
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+            ar_out = tensor_model_parallel_all_reduce(input_)
+            rms, residual_out = vllm.ir.ops.fused_add_rms_norm(
+                ar_out, residual, norm_weight, eps
+            )
+            quant_out, scale_out = self.quant_matcher(rms)
+            return quant_out, scale_out, residual_out, ar_out
+
+        return _pattern
+
+    @property
+    def replacement(self):
+        eps = self.epsilon
+        group_size = self.group_size
+
+        def _replacement(
+            residual: torch.Tensor,
+            input_: torch.Tensor,
+            norm_weight: torch.Tensor,
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+            fused = self.FUSED_AR_RMS_QUANT_WITH_AR_OUT_OP(
+                input_=input_,
+                residual=residual,
+                weight=norm_weight.to(input_.dtype),
+                epsilon=eps,
+                group_size=group_size,
+            )
+            return fused[0], fused[2], fused[1], fused[3]
+
+        return _replacement
+
+    @staticmethod
+    def extra_check(match: pm.Match) -> bool:
+        """Require one write-only, independent Qwen AR destination.
+
+        Directly writing the caller's output buffer is safe only if no graph
+        operation observes its old contents and it does not alias an input the
+        fused kernel reads.  Keep the older non-direct-output paths available
+        for every topology that cannot prove these conditions.
+        """
+        allreduce_nodes = [
+            node
+            for node in match.nodes
+            if node.target == torch.ops.vllm.all_reduce.default
+        ]
+        if len(allreduce_nodes) != 1:
+            return False
+
+        allreduce = allreduce_nodes[0]
+        matched_nodes = set(match.nodes)
+        copies = [
+            user
+            for user in allreduce.users
+            if user not in matched_nodes
+            and user.target == torch.ops.aten.copy_.default
+            and len(user.args) >= 2
+            and user.args[1] is allreduce
+        ]
+        if len(copies) != 1:
+            return False
+
+        copy = copies[0]
+        destination = copy.args[0]
+        if not isinstance(destination, fx.Node) or copy.users:
+            return False
+
+        read_inputs = {
+            match.kwargs.get("residual"),
+            match.kwargs.get("input_"),
+            match.kwargs.get("norm_weight"),
+        }
+        return destination not in read_inputs and set(destination.users) == {copy}
+
+
+def _rewrite_aiter_allreduce_output_copies(graph: fx.Graph) -> int:
+    """Retarget functional AR mirrors to safe caller-owned output buffers."""
+    mirror_op = (
+        rocm_aiter_ops.get_fused_allreduce_rmsnorm_quant_per_group_with_allreduce_out_op()  # noqa: E501
+    )
+    direct_op = (
+        rocm_aiter_ops.get_fused_allreduce_rmsnorm_quant_per_group_into_allreduce_out_op()  # noqa: E501
+    )
+    rewritten = 0
+
+    for mirror in list(graph.nodes):
+        if mirror.target != mirror_op:
+            continue
+
+        getitems = {
+            user.args[1]: user
+            for user in mirror.users
+            if user.target == operator.getitem
+            and len(user.args) == 2
+            and isinstance(user.args[1], int)
+        }
+        if set(getitems) != {0, 1, 2, 3}:
+            continue
+
+        ar_out = getitems[3]
+        copies = [
+            user
+            for user in ar_out.users
+            if user.target == torch.ops.aten.copy_.default
+            and len(user.args) >= 2
+            and user.args[1] is ar_out
+        ]
+        if len(copies) != 1 or set(ar_out.users) != set(copies):
+            continue
+
+        copy = copies[0]
+        destination = copy.args[0]
+        if (
+            not isinstance(destination, fx.Node)
+            or copy.users
+            or set(destination.users) != {copy}
+        ):
+            continue
+
+        if mirror.args:
+            if len(mirror.args) != 5:
+                continue
+            read_inputs = set(mirror.args[:3])
+        else:
+            read_inputs = {
+                mirror.kwargs.get("input_"),
+                mirror.kwargs.get("residual"),
+                mirror.kwargs.get("weight"),
+            }
+        if destination in read_inputs:
+            continue
+
+        with graph.inserting_before(mirror):
+            if mirror.args:
+                direct_args = (
+                    *mirror.args[:3],
+                    destination,
+                    *mirror.args[3:],
+                )
+                direct = graph.call_function(direct_op, args=direct_args)
+            else:
+                direct_kwargs = dict(mirror.kwargs)
+                direct_kwargs["allreduce_output"] = destination
+                direct = graph.call_function(direct_op, kwargs=direct_kwargs)
+            direct.meta = dict(mirror.meta)
+            direct_getitems: dict[int, fx.Node] = {}
+            for index in range(3):
+                direct_getitem = graph.call_function(
+                    operator.getitem, args=(direct, index)
+                )
+                direct_getitem.meta = dict(getitems[index].meta)
+                direct_getitems[index] = direct_getitem
+
+        for index in range(3):
+            getitems[index].replace_all_uses_with(direct_getitems[index])
+
+        graph.erase_node(copy)
+        for index in range(4):
+            graph.erase_node(getitems[index])
+        graph.erase_node(mirror)
+        rewritten += 1
+
+    return rewritten
+
+
+_GEMMA_GAMMA_CONVERSION_TARGETS = {
+    "aten._to_copy.default",
+    "aten.to.dtype",
+    "aten.to.device",
+    "aten.to.dtype_layout",
+    "prims.convert_element_type.default",
+}
+_GEMMA_GAMMA_ADD_TARGETS = {
+    "aten.add.Tensor",
+    "aten.add.Scalar",
+}
+
+
+def _is_scalar_one(value: object) -> bool:
+    return isinstance(value, (int, float)) and float(value) == 1.0
+
+
+def _gemma_gamma_conversion_input(
+    node: object, expected_dtype: torch.dtype
+) -> fx.Node | None:
+    if not isinstance(node, fx.Node):
+        return None
+    if str(node.target) not in _GEMMA_GAMMA_CONVERSION_TARGETS or not node.args:
+        return None
+    value = node.meta.get("val")
+    source = node.args[0]
+    if (
+        not isinstance(value, torch.Tensor)
+        or value.dtype != expected_dtype
+        or not isinstance(source, fx.Node)
+    ):
+        return None
+    return source
+
+
+def _extract_raw_gemma_gamma_weight(
+    gamma: object,
+) -> tuple[fx.Node, tuple[fx.Node, ...]] | None:
+    """Prove ``BF16(float(raw_weight) + 1)`` and return its raw weight.
+
+    No algebraic variants are accepted: the specialized native kernel mirrors
+    this exact conversion/rounding order, including BF16 rounding before the
+    RMS epilogue consumes gamma.
+    """
+    outer = gamma if isinstance(gamma, fx.Node) else None
+    add = _gemma_gamma_conversion_input(outer, torch.bfloat16)
+    if add is None or str(add.target) not in _GEMMA_GAMMA_ADD_TARGETS:
+        return None
+    if not _is_scalar_one(add.kwargs.get("alpha", 1)) or len(add.args) < 2:
+        return None
+
+    lhs, rhs = add.args[:2]
+    if _is_scalar_one(rhs):
+        float_weight = lhs
+    elif _is_scalar_one(lhs):
+        float_weight = rhs
+    else:
+        return None
+    raw = _gemma_gamma_conversion_input(float_weight, torch.float32)
+    if raw is None:
+        return None
+
+    raw_value = raw.meta.get("val")
+    gamma_value = outer.meta.get("val") if outer is not None else None
+    if (
+        not isinstance(raw_value, torch.Tensor)
+        or raw_value.dtype != torch.bfloat16
+        or raw_value.ndim != 1
+        or tuple(raw_value.shape) != (5120,)
+        or not raw_value.is_contiguous()
+        or not isinstance(gamma_value, torch.Tensor)
+        or gamma_value.dtype != torch.bfloat16
+        or tuple(gamma_value.shape) != (5120,)
+    ):
+        return None
+    assert outer is not None and isinstance(float_weight, fx.Node)
+    return raw, (outer, add, float_weight)
+
+
+def _get_aiter_weight_bias_1_op_pairs() -> dict[object, object]:
+    return {
+        rocm_aiter_ops.get_fused_allreduce_rmsnorm_quant_per_group_op(): (
+            rocm_aiter_ops.get_fused_allreduce_rmsnorm_quant_per_group_weight_bias_1_op()
+        ),
+        rocm_aiter_ops.get_fused_allreduce_rmsnorm_quant_per_group_with_allreduce_out_op(): (  # noqa: E501
+            rocm_aiter_ops.get_fused_allreduce_rmsnorm_quant_per_group_weight_bias_1_with_allreduce_out_op()  # noqa: E501
+        ),
+        rocm_aiter_ops.get_fused_allreduce_rmsnorm_quant_per_group_into_allreduce_out_op(): (  # noqa: E501
+            rocm_aiter_ops.get_fused_allreduce_rmsnorm_quant_per_group_weight_bias_1_into_allreduce_out_op()  # noqa: E501
+        ),
+        rocm_aiter_ops.get_fused_allreduce_rmsnorm_quant_per_group_with_bf16_norm_op(): (  # noqa: E501
+            rocm_aiter_ops.get_fused_allreduce_rmsnorm_quant_per_group_weight_bias_1_with_bf16_norm_op()  # noqa: E501
+        ),
+    }
+
+
+def _rewrite_gfx1201_gemma_weight_bias_1(graph: fx.Graph) -> int:
+    """Retarget proven raw-Gemma gamma chains to the independent AITER op."""
+    replacements = _get_aiter_weight_bias_1_op_pairs()
+    dead_candidates: set[fx.Node] = set()
+    rewritten = 0
+    for node in graph.nodes:
+        replacement = replacements.get(node.target)
+        if replacement is None:
+            continue
+
+        input_node = node.kwargs.get("input_") if node.kwargs else None
+        weight = node.kwargs.get("weight") if node.kwargs else None
+        if node.args:
+            if len(node.args) < 3:
+                continue
+            input_node = node.args[0]
+            weight = node.args[2]
+        input_value = (
+            input_node.meta.get("val") if isinstance(input_node, fx.Node) else None
+        )
+        if (
+            not isinstance(input_value, torch.Tensor)
+            or input_value.dtype != torch.bfloat16
+            or input_value.ndim != 2
+            or input_value.shape[-1] != 5120
+            or not input_value.is_contiguous()
+        ):
+            continue
+
+        extracted = _extract_raw_gemma_gamma_weight(weight)
+        if extracted is None:
+            continue
+        raw_weight, gamma_chain = extracted
+
+        node.target = replacement
+        if node.args:
+            args = list(node.args)
+            args[2] = raw_weight
+            node.args = tuple(args)
+        else:
+            kwargs = dict(node.kwargs)
+            kwargs["weight"] = raw_weight
+            node.kwargs = kwargs
+        dead_candidates.update(gamma_chain)
+        rewritten += 1
+
+    # Erase only the proven conversion chain and only after all consumers have
+    # been retargeted. Reverse graph order removes outer cast -> add -> FP32
+    # cast while preserving a shared raw checkpoint parameter.
+    for node in reversed(tuple(graph.nodes)):
+        if node in dead_candidates and not node.users:
+            graph.erase_node(node)
+    return rewritten
+
+
+def _is_exact_qwen36_27b_tp2_config(config: VllmConfig) -> bool:
+    model_config = config.model_config
+    if model_config is None:
+        return False
+    architectures = set(model_config.architectures or ())
+    if not architectures.intersection(
+        {"Qwen3_5ForConditionalGeneration", "Qwen3_6ForConditionalGeneration"}
+    ):
+        return False
+    text = getattr(model_config, "hf_text_config", None)
+    return bool(
+        text is not None
+        and config.parallel_config.tensor_parallel_size == 2
+        and getattr(text, "model_type", None) == "qwen3_5_text"
+        and getattr(text, "hidden_size", None) == 5120
+        and getattr(text, "num_attention_heads", None) == 24
+        and getattr(text, "head_dim", None) == 256
+        and getattr(text, "linear_num_value_heads", None) == 48
+        and getattr(text, "linear_value_head_dim", None) == 128
+        and getattr(text, "linear_num_key_heads", None) == 16
+        and getattr(text, "linear_key_head_dim", None) == 128
+    )
+
+
 class AiterAllreduceFusedAddRMSNormGroupQuantWithIndexerPattern(
     BasePattern, VllmPatternReplacement
 ):
@@ -1414,10 +2038,9 @@ class AiterAllreduceFusedAddRMSNormGroupQuantWithIndexerPattern(
     so the matcher can substitute the bf16 norm in its place.
 
     The trailing FP8 group-quant is matched via ``MatcherQuantFP8`` (consistent
-    with the sibling patterns above), which traces both ``QuantFP8.forward_hip``
-    and ``forward_native`` paths and so matches whichever op the call site
-    lowers to (``vllm.triton_per_token_group_quant_fp8`` or
-    ``vllm.rocm_aiter_group_fp8_quant``).
+    with the sibling patterns above). The caller selects whether its example
+    trace uses the native/auto-functionalized or ROCm AITER quant op so it
+    matches the actual producer in the compiled model graph.
     """
 
     def __init__(
@@ -1426,6 +2049,7 @@ class AiterAllreduceFusedAddRMSNormGroupQuantWithIndexerPattern(
         dtype: torch.dtype,
         device: str | None,
         group_size: int = 128,
+        match_rocm_aiter_quant: bool = True,
     ) -> None:
         super().__init__(dtype, device)
         self.epsilon = epsilon
@@ -1441,7 +2065,7 @@ class AiterAllreduceFusedAddRMSNormGroupQuantWithIndexerPattern(
                 scale=ScaleDesc(torch.float32, False, GroupShape(1, group_size)),
                 symmetric=True,
             ),
-            match_rocm_aiter=True,
+            match_rocm_aiter=match_rocm_aiter_quant,
         )
 
     def get_inputs(self) -> list[torch.Tensor]:
@@ -1512,6 +2136,7 @@ class RocmAiterAllReduceFusionPass(VllmFusionPatternMatcherPass):
     def __init__(self, config: VllmConfig) -> None:
         super().__init__(config, "rocm_aiter_allreduce_fusion_pass")
         self.disabled = True
+        self.gfx1201_weight_bias_1_enabled = False
         self.tp_size = get_tensor_model_parallel_world_size()
         if self.tp_size <= 1:
             logger.warning_once("AllReduce fusion pass is disabled for tp_size <= 1.")
@@ -1527,8 +2152,8 @@ class RocmAiterAllReduceFusionPass(VllmFusionPatternMatcherPass):
         if ca_comm is None:
             logger.warning_once(
                 "AITER allreduce fusions are disabled "
-                "because AITER Custom All Reduce is not enabled. "
-                "Set VLLM_ROCM_USE_AITER_CUSTOM_AR=1 "
+                "because an AITER all-reduce communicator is not enabled. "
+                "Set VLLM_ROCM_USE_AITER_FUSED_AR_RMS=1 "
                 "to enable it."
             )
             return
@@ -1557,11 +2182,32 @@ class RocmAiterAllReduceFusionPass(VllmFusionPatternMatcherPass):
             config.scheduler_config.max_num_batched_tokens,
         )
 
+        # gfx1201 validation (Qwen hidden=5120, TP2) found the graph-captured
+        # kernel faster than PyNccl + RMSNorm through token_num=8 after adding
+        # RDNA4 system-scope synchronization in AITER. At token_num=16 it is
+        # only break-even and above that it regresses. Restrict the pass at the
+        # compile-range boundary so larger batches and prefill retain PyNccl.
+        from vllm.platforms.rocm import on_gfx1201, on_gfx12x
+
+        gfx12_fusion_only = (
+            on_gfx12x() and rocm_aiter_ops.is_fused_all_reduce_rms_enabled()
+        )
+        if gfx12_fusion_only:
+            self.max_token_num = 8
+
         # Only register the AR+RMS+per-group-FP8-quant patterns when the
         # running aiter exposes the kernel. Older aiter builds (pre PR #2823)
         # fall back to the AR+RMS-only fusion paired with PR #41825's
         # standalone RMS+quant fusion -- still correct, just leaves the
         # post-AR quant as a standalone kernel.
+        # gfx1201's per-group path is validated separately because its
+        # 128-element groups use a 16-thread shuffle reduction on an RDNA4
+        # wavefront.  Random, high-dynamic-range and all-zero-group inputs at
+        # token_num=1/2/4/8/16 pass repeated eager and graph replay checks.
+        # Through token_num=8, graph-captured fusion is 1.46x--2.19x faster
+        # than PyNccl + fused RMSNorm + native group quant.  The shared pass
+        # cutoff above remains eight tokens because the AR+RMS-only variant
+        # reaches break-even earlier than this three-op variant.
         supports_per_group_quant = ca_comm.supports_per_group_quant
         if not supports_per_group_quant:
             logger.warning_once(
@@ -1570,6 +2216,47 @@ class RocmAiterAllReduceFusionPass(VllmFusionPatternMatcherPass):
                 "aiter past PR #2823 to enable the trailing per-group "
                 "FP8 quant fusion."
             )
+        supports_per_token_quant = ca_comm.supports_per_token_quant
+        if not supports_per_token_quant:
+            logger.warning_once(
+                "AITER AR+RMS+per-token-FP8-quant fusion disabled: aiter "
+                "build is missing 'custom_fused_ar_rms_quant'."
+            )
+        supports_allreduce_output = (
+            gfx12_fusion_only
+            and supports_per_group_quant
+            and ca_comm.supports_per_group_quant_allreduce_output
+        )
+        if (
+            gfx12_fusion_only
+            and supports_per_group_quant
+            and not supports_allreduce_output
+        ):
+            logger.warning_once(
+                "Qwen row-parallel AR-output fusion disabled: the AITER "
+                "build is missing the 'allreduce_output' capability. "
+                "Rebuild the gfx1201 AITER extension to enable it."
+            )
+
+        weight_bias_1_requested = bool(
+            envs.VLLM_ROCM_GFX1201_AITER_AR_RMS_WEIGHT_BIAS_1
+            and envs.VLLM_ROCM_GFX1201_GDN_STRIDED_Z
+        )
+        if (
+            weight_bias_1_requested
+            and on_gfx1201()
+            and gfx12_fusion_only
+            and supports_allreduce_output
+            and _is_exact_qwen36_27b_tp2_config(config)
+        ):
+            self.gfx1201_weight_bias_1_enabled = (
+                ca_comm.supports_per_group_quant_weight_bias_1
+            )
+            if not self.gfx1201_weight_bias_1_enabled:
+                logger.warning_once(
+                    "gfx1201 raw-Gemma gamma fusion disabled: rebuild AITER "
+                    "with the independent weight-bias-1 native entry point."
+                )
 
         for epsilon in [1e-5, 1e-6]:
             # Quant-fused variants must register first so the pattern matcher
@@ -1578,12 +2265,32 @@ class RocmAiterAllReduceFusionPass(VllmFusionPatternMatcherPass):
             # leaving the trailing quant op stranded as an unfused kernel.
             # Register larger subgraphs first (DeepSeek indexer fan-out, then
             # quant-only AR+RMS+quant, then AR+RMS-only).
+            if supports_per_token_quant:
+                self.register(
+                    AiterAllreduceFusedAddRMSNormTokenQuantFP8Pattern(
+                        epsilon,
+                        self.model_dtype,
+                        self.device,
+                        match_rocm_aiter_quant=False,
+                    )
+                )
             if supports_per_group_quant:
+                if supports_allreduce_output:
+                    ar_output_pattern = (
+                        AiterAllreduceFusedAddRMSNormGroupQuantWithAllreduceOutputPattern(  # noqa: E501
+                            epsilon, self.model_dtype, self.device
+                        )
+                    )
+                    self.register(
+                        ar_output_pattern,
+                        extra_check=ar_output_pattern.extra_check,
+                    )
                 self.register(
                     AiterAllreduceFusedAddRMSNormGroupQuantWithIndexerPattern(
                         epsilon,
                         self.model_dtype,
                         self.device,
+                        match_rocm_aiter_quant=not gfx12_fusion_only,
                     )
                 )
                 self.register(
@@ -1591,16 +2298,39 @@ class RocmAiterAllReduceFusionPass(VllmFusionPatternMatcherPass):
                         epsilon,
                         self.model_dtype,
                         self.device,
+                        match_rocm_aiter_quant=not gfx12_fusion_only,
                     )
+                )
+                dead_quant_pattern = (
+                    AiterAllreduceFusedAddRMSNormGroupQuantFP8DeadResidualPattern(
+                        epsilon,
+                        self.model_dtype,
+                        self.device,
+                        match_rocm_aiter_quant=not gfx12_fusion_only,
+                    )
+                )
+                self.register(
+                    dead_quant_pattern,
+                    extra_check=dead_quant_pattern.extra_check,
                 )
                 self.register(
                     AiterAllreduceFusedAddRMSNormGroupQuantFP8Pattern(
                         epsilon,
                         self.model_dtype,
                         self.device,
+                        match_rocm_aiter_quant=not gfx12_fusion_only,
                     )
                 )
 
+            dead_residual_pattern = AiterAllreduceFusedAddRMSNormDeadResidualPattern(
+                epsilon,
+                self.model_dtype,
+                self.device,
+            )
+            self.register(
+                dead_residual_pattern,
+                extra_check=dead_residual_pattern.extra_check,
+            )
             self.register(
                 AiterAllreduceFusedRMSNormPattern(
                     epsilon,
@@ -1633,7 +2363,17 @@ class RocmAiterAllReduceFusionPass(VllmFusionPatternMatcherPass):
     @VllmInductorPass.time_and_log
     def __call__(self, graph: fx.Graph) -> None:
         self.matched_count = self.pm_pass.apply(graph)
+        direct_output_count = _rewrite_aiter_allreduce_output_copies(graph)
+        weight_bias_1_count = 0
+        if self.gfx1201_weight_bias_1_enabled:
+            weight_bias_1_count = _rewrite_gfx1201_gemma_weight_bias_1(graph)
+            if weight_bias_1_count:
+                graph.lint()
         VllmPatternMatcherPass.match_table[self.pass_name] += self.matched_count
         logger.debug(
-            "%s Replaced %s patterns", self.__class__.__name__, self.matched_count
+            "%s replaced %s patterns (%s direct AR outputs, %s raw gamma)",
+            self.__class__.__name__,
+            self.matched_count,
+            direct_output_count,
+            weight_bias_1_count,
         )

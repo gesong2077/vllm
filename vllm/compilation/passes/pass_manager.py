@@ -10,6 +10,7 @@ from vllm import envs
 from vllm._aiter_ops import (
     check_aiter_fused_qk_rmsnorm,
     is_gfx12_aiter_gated_rms_quant_available,
+    is_gfx1201_aiter_sigmoid_mul_quant_available,
     rocm_aiter_ops,
 )
 from vllm.compilation.passes.utility.post_cleanup import PostCleanupPass
@@ -32,13 +33,29 @@ if rocm_aiter_ops.is_enabled():
         RocmAiterSiluMulFp8GroupQuantFusionPass,
         RocmAiterTritonAddRMSNormPadFusionPass,
     )
+elif rocm_aiter_ops.is_fused_all_reduce_rms_enabled():
+    # gfx12 selectively exposes only fused AR+RMS; importing the broader ROCm
+    # fusion module would require full AITER op registration.
+    from .fusion.allreduce_rms_fusion import (
+        RocmAiterAllReduceFusionPass,
+    )
 
 if current_platform.is_cuda_alike() or current_platform.is_xpu():
     from .fusion.sequence_parallelism import SequenceParallelismPass
 
+if current_platform.is_rocm():
+    from .fusion.rocm_quickreduce_output_fusion import (
+        RocmQuickReduceOutputFusionPass,
+    )
+
 if is_gfx12_aiter_gated_rms_quant_available():
     from .fusion.rocm_gfx12_aiter_gated_rms_quant_fusion import (
         RocmGfx12AiterGatedRMSNormQuantFusionPass,
+    )
+
+if is_gfx1201_aiter_sigmoid_mul_quant_available():
+    from .fusion.rocm_gfx1201_aiter_sigmoid_mul_quant_fusion import (
+        RocmGfx1201AiterSigmoidMulQuantFusionPass,
     )
 
 if current_platform.is_cuda_alike():
@@ -164,10 +181,15 @@ class PostGradPassManager(CustomGraphPass):  # type: ignore[misc]
                 self.passes += [RocmAiterTritonAddRMSNormPadFusionPass(config)]
 
             if self.pass_config.fuse_allreduce_rms:
-                if rocm_aiter_ops.is_enabled():
+                if (
+                    rocm_aiter_ops.is_enabled()
+                    or rocm_aiter_ops.is_fused_all_reduce_rms_enabled()
+                ):
                     self.passes += [RocmAiterAllReduceFusionPass(config)]
                 else:
                     self.passes += [AllReduceFusionPass(config)]
+                if current_platform.is_rocm():
+                    self.passes += [RocmQuickReduceOutputFusionPass(config)]
 
             if self.pass_config.fuse_norm_quant:
                 if is_gfx12_aiter_gated_rms_quant_available():
@@ -182,6 +204,10 @@ class PostGradPassManager(CustomGraphPass):  # type: ignore[misc]
 
             if self.pass_config.fuse_act_quant:
                 self.passes += [ActivationQuantFusionPass(config)]
+                if is_gfx1201_aiter_sigmoid_mul_quant_available():
+                    self.passes += [
+                        RocmGfx1201AiterSigmoidMulQuantFusionPass(config),
+                    ]
                 if rocm_aiter_ops.is_enabled():
                     self.passes += [RocmAiterSiluMulFp8GroupQuantFusionPass(config)]
 

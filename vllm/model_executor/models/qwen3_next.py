@@ -8,6 +8,7 @@ from itertools import islice
 import torch
 from torch import nn
 
+from vllm import envs
 from vllm._aiter_ops import rocm_aiter_ops
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import CacheConfig, ModelConfig, VllmConfig
@@ -320,14 +321,19 @@ class Qwen3NextAttention(nn.Module):
         self.k_norm = Qwen3NextRMSNorm(self.head_dim, eps=config.rms_norm_eps)
 
         # Fuse the gated split + QK-RMSNorm + (partial) NeoX RoPE + gate copy.
-        # TODO: support MRoPE
+        # The gfx1201 opt-in also supports exact three-axis (interleaved or
+        # sectioned) MRoPE, including multimodal requests.
         mm_config = model_config.multimodal_config if model_config else None
         text_only = mm_config is None or mm_config.language_model_only
+        gfx1201_mrope = bool(
+            current_platform.is_rocm()
+            and envs.VLLM_ROCM_GFX1201_FUSED_QK_NORM_MROPE_GATE
+            and getattr(self.rotary_emb, "mrope_section", None) is not None
+        )
         self.use_fused_qk_norm_rope_gate = (
             self.attn_output_gate
             and getattr(self.rotary_emb, "is_neox_style", False)
-            and current_platform.is_cuda()
-            and text_only
+            and ((current_platform.is_cuda() and text_only) or gfx1201_mrope)
         )
 
     def _project_qkv_gate(
@@ -345,22 +351,27 @@ class Qwen3NextAttention(nn.Module):
             q_gate, k, v = qkv.split(
                 [self.q_size * 2, self.kv_size, self.kv_size], dim=-1
             )
-            # mRoPE passes positions as (3, n_tokens) for T/H/W. Fusion is only
-            # enabled text-only, where the three rows are identical, so taking
-            # the T row is exact. (1D positions pass through.)
-            pos = positions[0] if positions.ndim == 2 else positions
+            mrope_section = (
+                getattr(self.rotary_emb, "mrope_section", None)
+                if positions.ndim == 2
+                else None
+            )
             q, k, gate = fused_qk_rmsnorm_rope_gate(
                 q_gate,
                 k,
                 self.q_norm.weight.float() + 1.0,
                 self.k_norm.weight.float() + 1.0,
                 self.rotary_emb.cos_sin_cache,
-                pos,
+                positions,
                 self.q_norm.variance_epsilon,
                 self.num_heads,
                 self.num_kv_heads,
                 self.head_dim,
                 self.rotary_emb.rotary_dim,
+                mrope_section=mrope_section,
+                mrope_interleaved=getattr(
+                    self.rotary_emb, "mrope_interleaved", False
+                ),
             )
             return q, k, v, gate
 

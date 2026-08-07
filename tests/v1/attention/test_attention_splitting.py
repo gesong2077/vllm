@@ -348,6 +348,8 @@ def test_prefill_split_across_ubatches(
     first_meta = _make_metadata_with_slice(ubatch_slices[0], common)
     second_meta = _make_metadata_with_slice(ubatch_slices[1], common)
 
+    parent_num_computed = common._num_computed_tokens_cpu.clone()
+
     # Token counts match the split
     assert first_meta.num_actual_tokens == split_point
     assert second_meta.num_actual_tokens == num_tokens - split_point
@@ -373,6 +375,18 @@ def test_prefill_split_across_ubatches(
     assert qlen_first_last == tokens_in_first_chunk
     assert qlen_first_last + qlen_second_first == int(orig_q_lens[split_req_idx])
 
+    # The CPU context-length mirror must track the same continuation offset as
+    # the device-side calculation. It must not mutate the parent metadata.
+    assert torch.equal(
+        first_meta._num_computed_tokens_cpu,
+        first_meta.compute_num_computed_tokens(),
+    )
+    assert torch.equal(
+        second_meta._num_computed_tokens_cpu,
+        second_meta.compute_num_computed_tokens(),
+    )
+    assert torch.equal(common._num_computed_tokens_cpu, parent_num_computed)
+
     # Check seq_lens adjustments
     # Context lengths per original request
     context_lens = [s - q for s, q in zip(seq_lens, query_lens)]
@@ -395,6 +409,30 @@ def test_prefill_split_across_ubatches(
         # Map to original request index
         orig_idx = split_req_idx + j
         assert int(second_meta.seq_lens[j]) == seq_lens[orig_idx]
+
+
+def test_prefill_middle_slice_updates_num_computed_tokens_cpu():
+    """A middle ubatch both starts and ends inside the same request."""
+    common = create_common_attn_metadata(
+        BatchSpec(seq_lens=[24], query_lens=[16]),
+        block_size=16,
+        device=torch.device("cpu"),
+    )
+    parent_num_computed = common._num_computed_tokens_cpu.clone()
+
+    middle = _make_metadata_with_slice(
+        UBatchSlice(request_slice=slice(0, 1), token_slice=slice(4, 8)),
+        common,
+    )
+
+    assert middle.query_start_loc_cpu.tolist() == [0, 4]
+    assert middle.seq_lens.tolist() == [16]
+    assert middle._num_computed_tokens_cpu.tolist() == [12]
+    assert torch.equal(
+        middle._num_computed_tokens_cpu,
+        middle.compute_num_computed_tokens(),
+    )
+    assert torch.equal(common._num_computed_tokens_cpu, parent_num_computed)
 
 
 def test_build_attention_metadata_zeros_stale_is_prefilling():

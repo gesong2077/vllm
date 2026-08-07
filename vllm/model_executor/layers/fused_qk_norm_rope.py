@@ -30,6 +30,7 @@ def _fused_qk_rmsnorm_rope_gate_kernel(
     k_out_stride_t,
     gate_out_stride_t,
     cache_stride_p,
+    positions_stride_axis,
     num_q_heads: tl.constexpr,
     num_kv_heads: tl.constexpr,
     head_dim: tl.constexpr,
@@ -40,6 +41,11 @@ def _fused_qk_rmsnorm_rope_gate_kernel(
     HEAD_BLOCK: tl.constexpr,
     ROT_HALF_BLOCK: tl.constexpr,
     HAS_PASS: tl.constexpr,
+    HAS_MROPE: tl.constexpr,
+    MROPE_INTERLEAVED: tl.constexpr,
+    MROPE_SECTION_T: tl.constexpr,
+    MROPE_SECTION_H: tl.constexpr,
+    MROPE_SECTION_W: tl.constexpr,
 ):
     token = tl.program_id(0)
     head = tl.program_id(1)
@@ -90,7 +96,32 @@ def _fused_qk_rmsnorm_rope_gate_kernel(
     x_rot2 = (x_rot2 * inv_rms * w_rot2).to(INPUT_DTYPE).to(tl.float32)
 
     # Always use int64 for position to avoid overflow in address computation.
-    pos = tl.load(positions_ptr + token).to(tl.int64)
+    # Multimodal RoPE carries independent temporal/height/width positions.
+    # Select the position axis per rotary frequency without materializing the
+    # three cache rows or the interleaved cos/sin tensors.
+    position_axis = tl.zeros(rot_offs.shape, dtype=tl.int32)
+    if HAS_MROPE:
+        if MROPE_INTERLEAVED:
+            h_mask = ((rot_offs % 3) == 1) & (
+                rot_offs <= 3 * MROPE_SECTION_H
+            )
+            w_mask = ((rot_offs % 3) == 2) & (
+                rot_offs <= 3 * MROPE_SECTION_W
+            )
+        else:
+            h_start = MROPE_SECTION_T
+            w_start = MROPE_SECTION_T + MROPE_SECTION_H
+            h_mask = (rot_offs >= h_start) & (rot_offs < w_start)
+            w_mask = (rot_offs >= w_start) & (
+                rot_offs < w_start + MROPE_SECTION_W
+            )
+        position_axis = tl.where(h_mask, 1, position_axis)
+        position_axis = tl.where(w_mask, 2, position_axis)
+    pos = tl.load(
+        positions_ptr + token + position_axis * positions_stride_axis,
+        mask=rot_mask,
+        other=0,
+    ).to(tl.int64)
     cache_offset = pos * cache_stride_p
     cos = tl.load(
         cos_sin_cache_ptr + cache_offset + rot_offs, mask=rot_mask, other=0.0
@@ -126,6 +157,8 @@ def fused_qk_rmsnorm_rope_gate(
     num_kv_heads: int,
     head_dim: int,
     rotary_dim: int,
+    mrope_section: list[int] | None = None,
+    mrope_interleaved: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Fused split + QK-RMSNorm + (partial) RoPE + gate copy for Qwen3.5 attn.
 
@@ -135,12 +168,14 @@ def fused_qk_rmsnorm_rope_gate(
         q_weight: (head_dim,) GemmaRMSNorm effective weight (already +1)
         k_weight: (head_dim,) GemmaRMSNorm effective weight (already +1)
         cos_sin_cache: (max_pos, rotary_dim) packed [cos|sin]
-        positions: (n_tokens,) int32 or int64
+        positions: (n_tokens,) or (3, n_tokens), int32 or int64
         eps: RMSNorm epsilon
         num_q_heads: number of Q heads (after TP split)
         num_kv_heads: number of KV heads (after TP split)
         head_dim: per-head dimension
         rotary_dim: rotary dimension; must be even and <= head_dim
+        mrope_section: optional [temporal, height, width] half-rotary sections
+        mrope_interleaved: whether the three MRoPE sections are interleaved
 
     Returns:
         (q_out, k_out, gate_out) -- all contiguous (n_tokens, heads * head_dim).
@@ -150,6 +185,23 @@ def fused_qk_rmsnorm_rope_gate(
         raise ValueError(
             f"rotary_dim must be a positive even integer <= head_dim, "
             f"got rotary_dim={rotary_dim}, head_dim={head_dim}"
+        )
+    has_mrope = mrope_section is not None
+    if has_mrope:
+        if positions.ndim != 2 or positions.shape[0] != 3:
+            raise ValueError(
+                "MRoPE positions must have shape (3, n_tokens), got "
+                f"{tuple(positions.shape)}"
+            )
+        if len(mrope_section) != 3 or sum(mrope_section) != rotary_dim // 2:
+            raise ValueError(
+                "mrope_section must contain three entries summing to "
+                f"rotary_dim / 2, got {mrope_section}"
+            )
+    elif positions.ndim != 1:
+        raise ValueError(
+            "non-MRoPE positions must have shape (n_tokens,), got "
+            f"{tuple(positions.shape)}"
         )
 
     n_tokens = q_gate.shape[0]
@@ -185,6 +237,7 @@ def fused_qk_rmsnorm_rope_gate(
         k_out.stride(0),
         gate_out.stride(0),
         cos_sin_cache.stride(0),
+        positions.stride(0) if has_mrope else 0,
         num_q_heads,
         num_kv_heads,
         head_dim,
@@ -195,6 +248,11 @@ def fused_qk_rmsnorm_rope_gate(
         HEAD_BLOCK=head_block,
         ROT_HALF_BLOCK=rot_half_block,
         HAS_PASS=rotary_dim < head_dim,
+        HAS_MROPE=has_mrope,
+        MROPE_INTERLEAVED=mrope_interleaved,
+        MROPE_SECTION_T=mrope_section[0] if has_mrope else 0,
+        MROPE_SECTION_H=mrope_section[1] if has_mrope else 0,
+        MROPE_SECTION_W=mrope_section[2] if has_mrope else 0,
         num_warps=num_warps,
         num_stages=2,
     )

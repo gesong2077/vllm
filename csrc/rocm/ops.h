@@ -29,6 +29,24 @@ void wvSplitKQBlock(const at::Tensor& in_a, const at::Tensor& in_b,
                     at::Tensor& out_c, const at::Tensor& scale_a,
                     const at::Tensor& scale_b, const int64_t CuCount);
 
+void wvSplitKQPreShuffledPTPC(
+    const at::Tensor& in_a, const at::Tensor& in_b,
+    const std::optional<at::Tensor>& in_bias, at::Tensor& out_c,
+    const at::Tensor& scale_a, const at::Tensor& scale_b,
+    const int64_t CuCount);
+
+void wvSplitKQRowMajorPTPC(
+    const at::Tensor& in_a, const at::Tensor& in_b,
+    const std::optional<at::Tensor>& in_bias, at::Tensor& out_c,
+    const at::Tensor& scale_a, const at::Tensor& scale_b,
+    const int64_t CuCount);
+
+void gfx1201GdnDualProjection(
+    const at::Tensor& q_weight, const at::Tensor& q_activation,
+    const at::Tensor& q_activation_scale, const at::Tensor& q_weight_scale,
+    const at::Tensor& hidden, const at::Tensor& ba_weight,
+    at::Tensor& q_output, at::Tensor& ba_output);
+
 void fp8_lm_head_refine(const at::Tensor& local_logits,
                         const at::Tensor& hidden,
                         const at::Tensor& weight,

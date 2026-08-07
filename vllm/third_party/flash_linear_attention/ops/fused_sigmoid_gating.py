@@ -222,7 +222,13 @@ def fused_sigmoid_gating_delta_rule_update(
     else:
         assert scale > 0, "scale must be positive"
 
-    o = q.new_empty(NK, *v.shape)
+    # Keep NULL_BLOCK_ID graph slots zero without adding a wide zero-store
+    # branch to every valid-state recurrent program.
+    o = (
+        q.new_zeros(NK, *v.shape)
+        if ssm_state_indices is not None
+        else q.new_empty(NK, *v.shape)
+    )
     if inplace_final_state:
         final_state = initial_state
     else:

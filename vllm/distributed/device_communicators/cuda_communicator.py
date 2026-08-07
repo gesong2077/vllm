@@ -27,6 +27,36 @@ from .base_device_communicator import DeviceCommunicatorBase
 logger = init_logger(__name__)
 
 
+_GFX1201_AITER_GRAPH_PLAIN_AR_HIDDEN_BY_M = {
+    # Keep this as an exact allow-list, not a min/max envelope.  Only these
+    # Qwen TP2 shapes were compared against PyNCCL on R9700; intermediate
+    # hidden sizes may have a different crossover and must fall back until
+    # they are measured independently.
+    1: frozenset({3072, 5120, 7168, 8192, 17408}),
+    4: frozenset({3072, 5120, 7168, 8192}),
+    8: frozenset({3072, 5120}),
+}
+
+
+def _gfx1201_aiter_graph_plain_ar_shape_supported(input_: torch.Tensor) -> bool:
+    """Return whether ``input_`` is in the exact measured R9700 TP2 table."""
+    if input_.dtype not in (torch.float16, torch.bfloat16) or input_.ndim != 2:
+        return False
+    token_count, hidden_size = input_.shape
+    measured_hidden_sizes = _GFX1201_AITER_GRAPH_PLAIN_AR_HIDDEN_BY_M.get(
+        token_count
+    )
+    return measured_hidden_sizes is not None and hidden_size in measured_hidden_sizes
+
+
+def _on_rocm_gfx12() -> bool:
+    if not current_platform.is_rocm():
+        return False
+    from vllm.platforms.rocm import on_gfx12x
+
+    return on_gfx12x()
+
+
 def _trace_torch_dist_fallback(reason: str, tensor: torch.Tensor) -> None:
     if os.environ.get("VLLM_TRACE_TORCH_DIST_FALLBACK", "0") != "1":
         return
@@ -73,20 +103,34 @@ class CudaCommunicator(DeviceCommunicatorBase):
             use_torch_symm_mem = False
             use_flashinfer_allreduce = False
             use_aiter_allreduce = False
+            use_aiter_plain_allreduce = False
+            use_gfx1201_aiter_plain_allreduce = False
         else:
             from vllm.distributed.parallel_state import _ENABLE_CUSTOM_ALL_REDUCE
 
             use_custom_allreduce = _ENABLE_CUSTOM_ALL_REDUCE
             use_torch_symm_mem = envs.VLLM_ALLREDUCE_USE_SYMM_MEM
             use_flashinfer_allreduce = envs.VLLM_ALLREDUCE_USE_FLASHINFER
-            use_aiter_allreduce = use_custom_allreduce and bool(
+            use_aiter_plain_allreduce = use_custom_allreduce and bool(
                 rocm_aiter_ops.is_custom_all_reduce_enabled()
+            )
+            use_gfx1201_aiter_plain_allreduce = use_custom_allreduce and bool(
+                rocm_aiter_ops.is_gfx1201_plain_all_reduce_enabled()
+            )
+            use_aiter_allreduce = (
+                use_aiter_plain_allreduce
+                or use_gfx1201_aiter_plain_allreduce
+                or bool(rocm_aiter_ops.is_fused_all_reduce_rms_enabled())
             )
 
         self.use_custom_allreduce = use_custom_allreduce
         self.use_torch_symm_mem = use_torch_symm_mem
         self.use_flashinfer_allreduce = use_flashinfer_allreduce
         self.use_aiter_allreduce = use_aiter_allreduce
+        self.use_aiter_plain_allreduce = use_aiter_plain_allreduce
+        self.use_gfx1201_aiter_plain_allreduce = (
+            use_gfx1201_aiter_plain_allreduce
+        )
 
         # lazy import to avoid documentation build error
         from vllm.distributed.device_communicators.custom_all_reduce import (
@@ -134,7 +178,13 @@ class CudaCommunicator(DeviceCommunicatorBase):
                 device=self.device,
             )
 
-        if use_custom_allreduce and self.aiter_ar_comm is None and self.world_size > 1:
+        if (
+            use_custom_allreduce
+            and not self.use_aiter_plain_allreduce
+            and not self.use_gfx1201_aiter_plain_allreduce
+            and not _on_rocm_gfx12()
+            and self.world_size > 1
+        ):
             # Initialize a custom fast all-reduce implementation.
             custom_ar_max_size = (
                 96 * 1024 * 1024
@@ -282,7 +332,12 @@ class CudaCommunicator(DeviceCommunicatorBase):
         if self.fi_ar_comm is not None and not self.fi_ar_comm.disabled:
             enabled_ar_backends.append("FLASHINFER")
         if self.aiter_ar_comm is not None and not self.aiter_ar_comm.disabled:
-            enabled_ar_backends.append("AITER_CUSTOM")
+            if self.use_aiter_plain_allreduce:
+                enabled_ar_backends.append("AITER_CUSTOM")
+            elif self.use_gfx1201_aiter_plain_allreduce:
+                enabled_ar_backends.append("AITER_GFX1201_GRAPH_PLAIN")
+            else:
+                enabled_ar_backends.append("AITER_FUSED_AR_RMS_ONLY")
         if self.ca_comm is not None and not self.ca_comm.disabled:
             enabled_ar_backends.append("CUSTOM")
         if self.symm_mem_comm is not None and not self.symm_mem_comm.disabled:
@@ -298,6 +353,18 @@ class CudaCommunicator(DeviceCommunicatorBase):
             "[" + ", ".join(f"'{b}'" for b in all_potential_ar_backends) + "]",
             scope="global",
         )
+
+    def _should_use_gfx1201_aiter_plain_allreduce(self, input_) -> bool:
+        if (
+            not self.use_gfx1201_aiter_plain_allreduce
+            or self.world_size != 2
+            or not _gfx1201_aiter_graph_plain_ar_shape_supported(input_)
+        ):
+            return False
+        try:
+            return torch.cuda.is_current_stream_capturing()
+        except Exception:
+            return False
 
     def all_reduce(self, input_):
         # since currently we perform copy input -> symm_input -> out-of-place AR
@@ -331,6 +398,10 @@ class CudaCommunicator(DeviceCommunicatorBase):
         aiter_ar_comm = self.aiter_ar_comm
         if (
             aiter_ar_comm is not None
+            and (
+                self.use_aiter_plain_allreduce
+                or self._should_use_gfx1201_aiter_plain_allreduce(input_)
+            )
             and not aiter_ar_comm.disabled
             and aiter_ar_comm.should_custom_ar(input_)
         ):

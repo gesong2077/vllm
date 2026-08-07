@@ -72,6 +72,8 @@ class GDNAttentionMetadata:
     prefill_query_start_loc: torch.Tensor | None = None
     prefill_state_indices: torch.Tensor | None = None
     prefill_has_initial_state: torch.Tensor | None = None
+    # CPU-derived scheduler fact used by AITER to omit an all-zero state tensor.
+    prefill_all_fresh: bool = False
 
     # The following attributes are for triton implementation of causal_conv1d
     nums_dict: dict | None = None
@@ -100,7 +102,9 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             _resolve_gdn_prefill_backend,
         )
 
-        self.gdn_prefill_backend: Literal["triton", "flashinfer", "cutedsl"]
+        self.gdn_prefill_backend: Literal[
+            "triton", "flashinfer", "cutedsl", "aiter"
+        ]
         _, self.gdn_prefill_backend = _resolve_gdn_prefill_backend(vllm_config)
 
         if self.speculative_config:
@@ -330,6 +334,7 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
         prefill_query_start_loc: torch.Tensor | None = None
         prefill_state_indices: torch.Tensor | None = None
         prefill_has_initial_state: torch.Tensor | None = None
+        prefill_all_fresh = False
         if num_prefills > 0:
             from vllm.third_party.flash_linear_attention.ops.utils import (
                 FLA_CHUNK_SIZE,
@@ -368,7 +373,7 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
                     total_tokens,
                     FLA_CHUNK_SIZE,
                 )
-            else:
+            elif self.gdn_prefill_backend != "aiter":
                 gpu_device = query_start_loc.device
                 # Only prefill batches use FLA chunk ops.
                 # Pre-compute on CPU and async-copy to GPU to avoid
@@ -387,11 +392,17 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
                     prepare_chunk_offsets(prefill_query_start_loc_cpu, FLA_CHUNK_SIZE),
                     device=gpu_device,
                 )
+            # AITER opt_vk derives and identity-caches its own chunk metadata
+            # from cu_seqlens. Leave both tensors unset to avoid redundant CPU
+            # work and H2D copies on every scheduler step.
 
         if num_prefills > 0:
             has_initial_state = context_lens_tensor > 0
+            context_lens_cpu = m._num_computed_tokens_cpu
             if spec_sequence_masks_cpu is not None:
                 has_initial_state = has_initial_state[~spec_sequence_masks_cpu]
+                if context_lens_cpu is not None:
+                    context_lens_cpu = context_lens_cpu[~spec_sequence_masks_cpu]
                 assert non_spec_query_start_loc_cpu is not None
             nums_dict, batch_ptr, token_chunk_offset_ptr = (
                 compute_causal_conv1d_metadata(
@@ -401,8 +412,16 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             )
             if spec_sequence_masks is None and num_decodes > 0:
                 prefill_has_initial_state = has_initial_state[num_decodes:]
+                if context_lens_cpu is not None:
+                    context_lens_cpu = context_lens_cpu[num_decodes:]
             else:
                 prefill_has_initial_state = has_initial_state
+            # The model runner normally supplies this CPU mirror. Fail closed
+            # when it is unavailable rather than introducing a device sync.
+            if context_lens_cpu is not None and context_lens_cpu.numel() > 0:
+                prefill_all_fresh = not bool(
+                    torch.count_nonzero(context_lens_cpu).item()
+                )
         else:
             has_initial_state = None
 
@@ -498,6 +517,7 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             prefill_query_start_loc=prefill_query_start_loc,
             prefill_state_indices=prefill_state_indices,
             prefill_has_initial_state=prefill_has_initial_state,
+            prefill_all_fresh=prefill_all_fresh,
             spec_query_start_loc=spec_query_start_loc,
             non_spec_query_start_loc=non_spec_query_start_loc,
             spec_state_indices_tensor=spec_state_indices_tensor,

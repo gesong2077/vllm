@@ -127,6 +127,8 @@ if TYPE_CHECKING:
     VLLM_MXFP8_EMULATION_DEQUANT_AT_LOAD: bool = True
     VLLM_ROCM_USE_AITER: bool = False
     VLLM_ROCM_USE_AITER_CUSTOM_AR: bool = True
+    VLLM_ROCM_USE_AITER_FUSED_AR_RMS: bool = False
+    VLLM_ROCM_USE_AITER_PAGED_ATTN: bool = False
     VLLM_ROCM_USE_AITER_LINEAR: bool = True
     VLLM_ROCM_USE_AITER_LINEAR_HIPBMM: bool = False
     VLLM_ROCM_USE_AITER_MOE: bool = True
@@ -140,6 +142,15 @@ if TYPE_CHECKING:
     VLLM_ROCM_USE_AITER_FP4BMM: bool = True
     VLLM_ROCM_USE_AITER_UNIFIED_ATTENTION: bool = False
     VLLM_ROCM_USE_AITER_GATED_RMS_QUANT: bool = True
+    VLLM_ROCM_GFX1201_GDN_STRIDED_Z: bool = False
+    VLLM_ROCM_GFX1201_AITER_AR_RMS_WEIGHT_BIAS_1: bool = False
+    VLLM_ROCM_GFX1201_FUSED_ATTN_GATE_QUANT: bool = False
+    VLLM_ROCM_GFX1201_FUSED_QK_NORM_MROPE_GATE: bool = False
+    VLLM_ROCM_GFX1201_AITER_GDN_PREFILL: bool = False
+    VLLM_ROCM_GFX1201_AITER_PRESHUFFLED_FP8: bool = False
+    VLLM_ROCM_GFX1201_STRIDED_GDN_BA_DECODE: bool = False
+    VLLM_ROCM_GFX1201_GDN_DUAL_PROJECTION: bool = False
+    VLLM_ROCM_GFX1201_AITER_PLAIN_AR: bool = False
     VLLM_ROCM_FUSED_SILU_QUANT_THROUGHPUT: bool = True
     VLLM_ROCM_USE_AITER_FUSION_SHARED_EXPERTS: bool = False
     VLLM_ROCM_USE_AITER_TRITON_GEMM: bool = True
@@ -147,6 +158,15 @@ if TYPE_CHECKING:
     VLLM_ROCM_MTP_FP8_LM_HEAD: bool = True
     VLLM_ROCM_MTP_FP8_LM_HEAD_REFINE: bool = True
     VLLM_ROCM_MTP_FP8_LM_HEAD_TOPK: int = 1
+    VLLM_ROCM_GFX1201_BLOCK_FP8_FASTPATH: bool = True
+    VLLM_ROCM_GFX1201_BLOCK_FP8_FP32_SCALE: bool = False
+    VLLM_ROCM_GFX1201_BLOCK_FP8_SCALAR_B_SCALE: bool = True
+    VLLM_ROCM_GFX1201_BLOCK_FP8_COLMAJOR_A_SCALE: bool = False
+    VLLM_ROCM_GFX1201_FP8_SKINNY_CONFIG: str = "p16_y2_u2"
+    VLLM_ROCM_GFX1201_FP8_SKINNY_MTP_CONFIG: str = "production"
+    VLLM_ROCM_GFX1201_FP8_SKINNY_SCALE_DEDUP: bool = False
+    VLLM_ROCM_GFX1201_PRESHUFFLED_FP8_SKINNY_CONFIG: str = "p8_y4_u2"
+    VLLM_ROCM_GFX1201_ROW_MAJOR_FP8_SKINNY_CONFIG: str = "p16_y2_u2"
     VLLM_ROCM_FP8_PADDING: bool = True
     VLLM_ROCM_MOE_PADDING: bool = True
     VLLM_ROCM_SHUFFLE_KV_CACHE_LAYOUT: bool = False
@@ -237,6 +257,7 @@ if TYPE_CHECKING:
     VLLM_ROCM_QUICK_REDUCE_MAX_SIZE_BYTES_MB: int | None = None
     VLLM_ROCM_QUICK_REDUCE_MIN_SIZE_BYTES_MB: int | None = None
     VLLM_ROCM_QUICK_REDUCE_QUANTIZATION_MIN_SIZE_KB: int | None = None
+    VLLM_ROCM_GFX1201_QUICK_REDUCE_MAX_BLOCKS: int | None = None
     VLLM_ROCM_RDNA4_W4A16_KERNEL: Literal["auto", "128x128", "legacy"] = "auto"
     VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT: int = 480
     VLLM_ENABLE_CUDAGRAPH_GC: bool = False
@@ -1197,6 +1218,20 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_ROCM_USE_AITER_CUSTOM_AR": lambda: (
         os.getenv("VLLM_ROCM_USE_AITER_CUSTOM_AR", "True").lower() in ("true", "1")
     ),
+    # Initialize AITER's IPC communicator only for the fused AllReduce +
+    # RMSNorm compilation pass.  This is intentionally independent of
+    # VLLM_ROCM_USE_AITER_CUSTOM_AR: generic gfx1201 plain AITER custom
+    # all-reduce remains disabled, while its separately gated fused kernel is
+    # correct and faster than PyNccl + RMSNorm for the validated decode range.
+    "VLLM_ROCM_USE_AITER_FUSED_AR_RMS": lambda: (
+        os.getenv("VLLM_ROCM_USE_AITER_FUSED_AR_RMS", "False").lower()
+        in ("true", "1")
+    ),
+    # Whether to use aiter paged attention.
+    # By default is disabled.
+    "VLLM_ROCM_USE_AITER_PAGED_ATTN": lambda: (
+        os.getenv("VLLM_ROCM_USE_AITER_PAGED_ATTN", "False").lower() in ("true", "1")
+    ),
     # use aiter linear op if aiter ops are enabled
     # The following list of related ops
     # - scaled_mm (per-tensor / rowwise)
@@ -1267,6 +1302,81 @@ environment_variables: dict[str, Callable[[], Any]] = {
         os.getenv("VLLM_ROCM_USE_AITER_GATED_RMS_QUANT", "True").lower()
         in ("true", "1")
     ),
+    # Let the Qwen3.6 TP2 gated-RMSNorm quant kernel consume the original
+    # [tokens, 24, 128] QKVZ projection view on gfx1201. This removes a z
+    # clone, but remains opt-in until same-seed end-to-end validation passes.
+    "VLLM_ROCM_GFX1201_GDN_STRIDED_Z": lambda: (
+        os.getenv("VLLM_ROCM_GFX1201_GDN_STRIDED_Z", "False").lower()
+        in ("true", "1")
+    ),
+    # Consume the raw Gemma/Qwen RMS gamma in the exact gfx1201 TP2 M=1
+    # AR+RMS+group-quant graph kernel and apply BF16(float(weight) + 1)
+    # inside its epilogue. Kept opt-in until end-to-end decode validation.
+    "VLLM_ROCM_GFX1201_AITER_AR_RMS_WEIGHT_BIAS_1": lambda: (
+        os.getenv(
+            "VLLM_ROCM_GFX1201_AITER_AR_RMS_WEIGHT_BIAS_1", "False"
+        ).lower()
+        in ("true", "1")
+    ),
+    # Prototype the exact Qwen3.5 TP2 attention output-gate + 1x128 FP8
+    # quantization fusion on gfx1201. Keep this opt-in until its end-to-end
+    # crossover has been validated for both decode and prefill.
+    "VLLM_ROCM_GFX1201_FUSED_ATTN_GATE_QUANT": lambda: (
+        os.getenv("VLLM_ROCM_GFX1201_FUSED_ATTN_GATE_QUANT", "False").lower()
+        in ("true", "1")
+    ),
+    # Fuse Q/K RMSNorm, exact three-axis interleaved MRoPE, and Q gate
+    # extraction for Qwen3.5/3.6 attention on gfx1201. This removes four
+    # Inductor launches per attention layer in favor of one Triton launch.
+    # Keep the path opt-in until same-seed end-to-end validation passes.
+    "VLLM_ROCM_GFX1201_FUSED_QK_NORM_MROPE_GATE": lambda: (
+        os.getenv(
+            "VLLM_ROCM_GFX1201_FUSED_QK_NORM_MROPE_GATE", "False"
+        ).lower()
+        in ("true", "1")
+    ),
+    # Opt in to the narrow AITER chunk_gated_delta_rule_opt_vk prefill path
+    # validated for Qwen3.5 TP2 on gfx1201. This does not enable AITER's packed
+    # recurrent decode kernels or any other globally gated AITER capability.
+    "VLLM_ROCM_GFX1201_AITER_GDN_PREFILL": lambda: (
+        os.getenv("VLLM_ROCM_GFX1201_AITER_GDN_PREFILL", "False").lower()
+        in ("true", "1")
+    ),
+    # Use one AITER-preshuffled FP8 weight for both gfx1201 decode and prefill.
+    # A dedicated HIP/Triton small-M fallback closes CK's shape gaps, while
+    # M>=256 uses AITER's measured 218-227 TFLOP/s path.
+    "VLLM_ROCM_GFX1201_AITER_PRESHUFFLED_FP8": lambda: (
+        os.getenv(
+            "VLLM_ROCM_GFX1201_AITER_PRESHUFFLED_FP8", "False"
+        ).lower()
+        in ("true", "1")
+    ),
+    # Skip Qwen3.6's packed [b, a] materialization only for the exact gfx1201
+    # TP2, non-spec decode contract. Kept off by default until an end-to-end
+    # CUDA/HIP-graph run confirms the isolated bit-exact microbenchmark win.
+    "VLLM_ROCM_GFX1201_STRIDED_GDN_BA_DECODE": lambda: (
+        os.getenv(
+            "VLLM_ROCM_GFX1201_STRIDED_GDN_BA_DECODE", "False"
+        ).lower()
+        in ("true", "1")
+    ),
+    # Fuse the exact Qwen3.5/3.6-27B TP2 M=1 block-FP8 qkvz projection and
+    # BF16 b/a projection into one gfx1201 launch. The operator remains
+    # fail-closed and opt-in until a same-seed end-to-end decode A/B passes.
+    "VLLM_ROCM_GFX1201_GDN_DUAL_PROJECTION": lambda: (
+        os.getenv(
+            "VLLM_ROCM_GFX1201_GDN_DUAL_PROJECTION", "False"
+        ).lower()
+        in ("true", "1")
+    ),
+    # Narrow, graph-only AITER plain all-reduce prototype for R9700 TP2.
+    # This does not enable generic gfx12 CustomAllreduce; the communicator
+    # applies the independently measured M/hidden-size table and otherwise
+    # falls through to PyNCCL.
+    "VLLM_ROCM_GFX1201_AITER_PLAIN_AR": lambda: (
+        os.getenv("VLLM_ROCM_GFX1201_AITER_PLAIN_AR", "False").lower()
+        in ("true", "1")
+    ),
     # Use the packed large-token SiLU+FP8 quantization kernel. The C++
     # dispatcher defaults this on only for validated gfx1201 devices; setting
     # the variable explicitly still overrides the architecture default.
@@ -1305,6 +1415,112 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # A value of one keeps the approximate FP8 argmax path.
     "VLLM_ROCM_MTP_FP8_LM_HEAD_TOPK": lambda: max(
         1, int(os.getenv("VLLM_ROCM_MTP_FP8_LM_HEAD_TOPK", "1"))
+    ),
+    # Specialize contiguous 128x128 block-FP8 GEMMs for R9700. This removes
+    # modulo and boundary predicates from the common prefill path while
+    # retaining the generic Triton path as an environment-controlled fallback.
+    "VLLM_ROCM_GFX1201_BLOCK_FP8_FASTPATH": lambda: (
+        os.getenv("VLLM_ROCM_GFX1201_BLOCK_FP8_FASTPATH", "True").lower()
+        in ("true", "1")
+    ),
+    # BF16 checkpoint block scales are promoted to FP32 by every Triton CTA
+    # and K group. On gfx1201, materialize that exact conversion once at model
+    # load so the hot GEMM loop consumes native FP32 scales. This is separately
+    # switchable for end-to-end A/B testing and rollback.
+    "VLLM_ROCM_GFX1201_BLOCK_FP8_FP32_SCALE": lambda: (
+        os.getenv(
+            "VLLM_ROCM_GFX1201_BLOCK_FP8_FP32_SCALE", "False"
+        ).lower()
+        in ("true", "1")
+    ),
+    # A Triton output tile that stays inside one block-FP8 weight-scale row
+    # needs one scale per K group, not one identical load per output column.
+    # Keep this independently switchable so gfx1201 kernel changes can be
+    # benchmarked and rolled back without disabling the other fast-paths.
+    "VLLM_ROCM_GFX1201_BLOCK_FP8_SCALAR_B_SCALE": lambda: (
+        os.getenv(
+            "VLLM_ROCM_GFX1201_BLOCK_FP8_SCALAR_B_SCALE", "True"
+        ).lower()
+        in ("true", "1")
+    ),
+    # Rejected prefill activation-scale relayout diagnostic. Producers keep
+    # their existing row-major contract; the block-FP8 GEMM materializes a
+    # private column-major copy only for the two originally promising token
+    # counts. Including that copy yielded only +0.27% weighted overall and
+    # regressed individual production shapes, so this must remain disabled.
+    "VLLM_ROCM_GFX1201_BLOCK_FP8_COLMAJOR_A_SCALE": lambda: (
+        os.getenv(
+            "VLLM_ROCM_GFX1201_BLOCK_FP8_COLMAJOR_A_SCALE", "False"
+        ).lower()
+        in ("true", "1")
+    ),
+    # Debug/tuning override for the gfx1201 batch-one block-FP8 kernel. The
+    # production default remains available even when an unknown value is set.
+    "VLLM_ROCM_GFX1201_FP8_SKINNY_CONFIG": env_with_choices(
+        "VLLM_ROCM_GFX1201_FP8_SKINNY_CONFIG",
+        "p16_y2_u2",
+        [
+            "p16_y2_u2",
+            "p16_y1_u2",
+            "p16_y4_u2",
+            "p16_y2_u1",
+            "p16_y2_u4",
+            "p8_y2_u2",
+            "p8_y4_u2",
+        ],
+    ),
+    "VLLM_ROCM_GFX1201_FP8_SKINNY_MTP_CONFIG": env_with_choices(
+        "VLLM_ROCM_GFX1201_FP8_SKINNY_MTP_CONFIG",
+        "production",
+        [
+            "production",
+            "p16_y2_u2",
+            "p16_y4_u1",
+            "p8_y2_u1",
+            "p8_y2_u2",
+        ],
+    ),
+    # Candidate gfx1201 decode optimization: one scale load per eight lanes,
+    # with scale-product reuse for the production two-row output tile. Keep it
+    # disabled until correctness and end-to-end decode A/B tests are complete.
+    "VLLM_ROCM_GFX1201_FP8_SKINNY_SCALE_DEDUP": lambda: (
+        os.getenv(
+            "VLLM_ROCM_GFX1201_FP8_SKINNY_SCALE_DEDUP", "False"
+        ).lower()
+        in ("true", "1")
+    ),
+    "VLLM_ROCM_GFX1201_PRESHUFFLED_FP8_SKINNY_CONFIG": env_with_choices(
+        "VLLM_ROCM_GFX1201_PRESHUFFLED_FP8_SKINNY_CONFIG",
+        "p8_y4_u2",
+        [
+            "auto",
+            "p16_y2_u2",
+            "p16_y4_u2",
+            "p16_y4_u1",
+            "p16_y2_u4",
+            "p8_y4_u2",
+            "p16_y8_u1",
+            "p8_y8_u1",
+            "p8_y8_u2",
+            "p4_y8_u2",
+            "physical16_w8",
+            "physical16_w16",
+        ],
+    ),
+    "VLLM_ROCM_GFX1201_ROW_MAJOR_FP8_SKINNY_CONFIG": env_with_choices(
+        "VLLM_ROCM_GFX1201_ROW_MAJOR_FP8_SKINNY_CONFIG",
+        "p16_y2_u2",
+        [
+            "p16_y2_u2",
+            "p16_y4_u2",
+            "p16_y4_u1",
+            "p16_y2_u4",
+            "p8_y4_u2",
+            "p16_y8_u1",
+            "p8_y8_u1",
+            "p8_y8_u2",
+            "p4_y8_u2",
+        ],
     ),
     # Pad the fp8 weights to 256 bytes for ROCm
     "VLLM_ROCM_FP8_PADDING": lambda: bool(int(os.getenv("VLLM_ROCM_FP8_PADDING", "1"))),
@@ -1351,6 +1567,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # QuickReduce. This does not affect QuickReduce eligibility.
     "VLLM_ROCM_QUICK_REDUCE_QUANTIZATION_MIN_SIZE_KB": lambda: maybe_convert_int(
         os.environ.get("VLLM_ROCM_QUICK_REDUCE_QUANTIZATION_MIN_SIZE_KB", None)
+    ),
+    # Optional gfx1201 launch-grid cap for QuickReduce.  The original 1216
+    # block ceiling targets 304-CU MI300; R9700 has 64 CUs and benefits from a
+    # smaller grid on large prefill collectives.  C++ validates and consumes
+    # this value directly; registering it here avoids unknown-env warnings.
+    "VLLM_ROCM_GFX1201_QUICK_REDUCE_MAX_BLOCKS": lambda: maybe_convert_int(
+        os.environ.get("VLLM_ROCM_GFX1201_QUICK_REDUCE_MAX_BLOCKS", None)
     ),
     # RDNA4 W4A16 GEMM dispatch mode. The C++ kernel reads the same variable
     # directly; registering it here also keeps vLLM's unknown-env check quiet.

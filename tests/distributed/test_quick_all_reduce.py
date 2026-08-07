@@ -3,6 +3,7 @@
 
 import multiprocessing
 import random
+import time
 
 import pytest
 import ray
@@ -261,9 +262,30 @@ def graph_quickreduce(
         # this is used to demonstrate that each group can
         # communicate independently
         num_communication = rank // tp_size + 1
+        transition_delay_pending = True
 
         for sz in test_sizes:
             for dtype in [torch.float16, torch.bfloat16]:
+                # Exercise the eager -> graph transition on the same
+                # communicator.  Before graph/eager flag banks were split,
+                # the first device epoch (1) could alias this eager color (1)
+                # and consume the previous peer buffer.  Rank-dependent data
+                # makes that stale-buffer failure observable immediately.
+                eager_seed = torch.full(
+                    (sz,), rank % tp_size + 1, dtype=dtype, device=device
+                )
+                _assert_quickreduce(fa, eager_seed)
+                eager_out = fa.quick_all_reduce(eager_seed)
+                torch.accelerator.synchronize()
+                expected_sum = tp_size * (tp_size + 1) / 2
+                torch.testing.assert_close(
+                    eager_out,
+                    torch.full_like(eager_out, expected_sum),
+                    atol=2.5,
+                    rtol=0.1,
+                )
+                del eager_seed, eager_out
+
                 with graph_capture(device=device) as graph_capture_context:
                     device_idx = torch.accelerator.current_device_index()
                     inp1 = torch.randint(1, 23, (sz,), dtype=dtype, device=device_idx)
@@ -279,9 +301,26 @@ def graph_quickreduce(
                             dist.all_reduce(inp1, group=group)
                             out2 = tensor_model_parallel_all_reduce(inp2)
                             dist.all_reduce(inp2, group=group)
-                graph.replay()
-                torch.testing.assert_close(out1, inp1, atol=2.5, rtol=0.1)
-                torch.testing.assert_close(out2, inp2, atol=2.5, rtol=0.1)
+                # A graph captures host launch arguments only once. Replaying
+                # several times catches synchronization schemes that reuse a
+                # stale host-side flag color and accidentally consume the
+                # previous replay's peer buffer.
+                for replay_index in range(4):
+                    if (
+                        transition_delay_pending
+                        and replay_index == 0
+                        and rank % tp_size == 1
+                    ):
+                        # Make the old shared-bank bug deterministic: rank 0
+                        # would observe the eager color and skip waiting for
+                        # this delayed peer.  Separate graph banks correctly
+                        # block until rank 1 publishes the new input.
+                        time.sleep(0.05)
+                    graph.replay()
+                    torch.accelerator.synchronize()
+                    torch.testing.assert_close(out1, inp1, atol=2.5, rtol=0.1)
+                    torch.testing.assert_close(out2, inp2, atol=2.5, rtol=0.1)
+                    transition_delay_pending = False
 
 
 @ray.remote(num_gpus=1, max_calls=1)
@@ -371,6 +410,10 @@ def test_custom_quick_allreduce(
         )
 
     monkeypatch.setenv("VLLM_ROCM_QUICK_REDUCE_QUANTIZATION", quant_mode)
+    # Force every physical CTA to walk several logical tiles. This exercises
+    # graph epoch/color handling inside the kernel loop instead of only the
+    # one-tile case selected by the inherited MI300 grid cap.
+    monkeypatch.setenv("VLLM_ROCM_GFX1201_QUICK_REDUCE_MAX_BLOCKS", "64")
 
     multi_process_parallel(monkeypatch, tp_size, pipeline_parallel_size, test_target)
 

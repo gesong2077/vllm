@@ -71,6 +71,19 @@ struct packed_as<uint, 4> {
   using type = uint4;
 };
 
+// A 512-wide BF16 head assigns 16 elements (32 bytes) to each lane.  CUDA and
+// HIP do not expose a portable uint8 vector type, so represent the transaction
+// as two naturally aligned uint4 vectors.  The compiler lowers the aggregate
+// copy to two 16-byte global loads/stores while the existing packed conversion
+// loop can continue to address it as a flat sequence of 32-bit pairs.
+template <>
+struct packed_as<uint, 8> {
+  struct alignas(32) type {
+    uint4 lo;
+    uint4 hi;
+  };
+};
+
 template <typename T>
 __inline__ __device__ T warpReduceSum(T val) {
 #pragma unroll
@@ -587,6 +600,14 @@ void launchFusedQKNormRope(void* qkv, int const num_tokens,
                 k_weight, cos_sin_cache, position_ids, num_tokens, rotary_dim);
       });
       break;
+    case 512:
+      DISPATCH_INTERLEAVE(interleave, INTERLEAVE, {
+        fusedQKNormRopeKernel<scalar_t_in, scalar_t_cache, 512, INTERLEAVE>
+            <<<gridDim, blockDim, 0, stream>>>(
+                qkv, num_heads_q, num_heads_k, num_heads_v, eps, q_weight,
+                k_weight, cos_sin_cache, position_ids, num_tokens, rotary_dim);
+      });
+      break;
     default:
       STD_TORCH_CHECK(
           false, "Unsupported head dimension for fusedQKNormRope: ", head_dim);
@@ -682,6 +703,16 @@ void launchFusedQKNormRopeNTokenHeads(
       case 256:                                                              \
         DISPATCH_INTERLEAVE(interleave, INTERLEAVE, {                        \
           fusedQKNormRopeKernelNTokenHeads<scalar_t_in, scalar_t_cache, 256, \
+                                           INTERLEAVE, (N)>                  \
+              <<<gridDim, blockDim, smem_bytes, stream>>>(                   \
+                  qkv, num_heads_q, num_heads_k, num_heads_v, eps, q_weight, \
+                  k_weight, cos_sin_cache, position_ids, num_tokens,         \
+                  rotary_dim);                                               \
+        });                                                                  \
+        break;                                                               \
+      case 512:                                                              \
+        DISPATCH_INTERLEAVE(interleave, INTERLEAVE, {                        \
+          fusedQKNormRopeKernelNTokenHeads<scalar_t_in, scalar_t_cache, 512, \
                                            INTERLEAVE, (N)>                  \
               <<<gridDim, blockDim, smem_bytes, stream>>>(                   \
                   qkv, num_heads_q, num_heads_k, num_heads_v, eps, q_weight, \

@@ -5,6 +5,7 @@ import math
 
 import torch
 
+import vllm.envs as envs
 from vllm.config import CompilationMode, get_current_vllm_config
 from vllm.platforms import current_platform
 
@@ -196,6 +197,21 @@ class ChannelWiseTorchFP8ScaledMMLinearKernel(TorchFP8ScaledMMLinearKernel):
         bias: torch.Tensor | None,
         output_shape: list,
     ) -> torch.Tensor:
+        if current_platform.is_rocm():
+            from vllm.platforms.rocm import on_gfx12x
+
+            if envs.VLLM_ROCM_USE_SKINNY_GEMM and on_gfx12x():
+                output = torch.ops.vllm.rocm_per_token_channel_float_w8a8_scaled_mm_impl(
+                    A,
+                    B,
+                    out_dtype,
+                    As,
+                    Bs,
+                    bias,
+                )
+                num_tokens = _get_num_tokens(output_shape)
+                return torch.narrow(output, 0, 0, num_tokens).view(*output_shape)
+
         # Use unfused DQ due to limitations with scaled_mm
 
         # Symmetric quantized GEMM by definition computes the following:

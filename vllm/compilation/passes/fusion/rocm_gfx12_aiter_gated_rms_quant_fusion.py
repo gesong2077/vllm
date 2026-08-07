@@ -9,7 +9,12 @@ import torch._inductor.pattern_matcher as pm
 from torch import fx
 from torch._inductor.pattern_matcher import PatternMatcherPass
 from torch._ops import OpOverload
+from torch.fx.experimental.symbolic_shapes import statically_known_true
 
+from vllm._aiter_ops import (
+    GFX1201_QWEN_GDN_STRIDED_Z_MAX_TOKENS,
+    is_gfx1201_aiter_gdn_strided_z_available,
+)
 from vllm.config import VllmConfig, get_layers_from_vllm_config
 from vllm.logger import init_logger
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
@@ -31,14 +36,67 @@ def _get_fused_op() -> OpOverload:
     return torch.ops.vllm.rocm_aiter_fused_rms_gated_fp8_group_quant.default
 
 
+def _get_strided_z_fused_op() -> OpOverload:
+    return torch.ops.vllm.rocm_gfx1201_aiter_gdn_strided_z.default
+
+
+def _is_target_qwen36_config(config: VllmConfig) -> bool:
+    """Restrict the opt-in stride rewrite to the measured 27B checkpoint."""
+    model_config = config.model_config
+    architectures = () if model_config is None else model_config.architectures
+    if "Qwen3_5ForConditionalGeneration" not in (architectures or ()):
+        return False
+    assert model_config is not None
+    text_config = model_config.hf_text_config
+    return bool(
+        getattr(text_config, "model_type", None) == "qwen3_5_text"
+        and getattr(text_config, "hidden_size", None) == 5120
+        and getattr(text_config, "linear_num_value_heads", None) == 48
+        and getattr(text_config, "linear_value_head_dim", None) == 128
+        and getattr(text_config, "linear_num_key_heads", None) == 16
+        and getattr(text_config, "linear_key_head_dim", None) == 128
+    )
+
+
+def _is_small_token_strided_z_match(match: pm.Match) -> bool:
+    """Keep the clone-consuming rewrite out of the large prefill graph.
+
+    vLLM compiles Qwen into independent symbolic ranges for 1--8 and
+    9--8192 tokens.  ``statically_known_true`` consults the ShapeEnv range,
+    so the first range is accepted while the second retains the existing
+    clone plus generic fused gated-RMS/quant graph.
+    """
+    z_node = match.kwargs.get("z")
+    z = z_node.meta.get("val") if isinstance(z_node, fx.Node) else z_node
+    if not isinstance(z, torch.Tensor) or z.ndim == 0:
+        return False
+    num_tokens = z.shape[0]
+    return bool(
+        statically_known_true(num_tokens > 0)
+        and statically_known_true(
+            num_tokens <= GFX1201_QWEN_GDN_STRIDED_Z_MAX_TOKENS
+        )
+    )
+
+
 class Gfx12AiterRMSNormGatedFp8GroupQuantPattern:
     """Match per-head gated RMSNorm followed by native 1x128 FP8 quant."""
 
-    def __init__(self, epsilon: float, num_heads: int, head_dim: int) -> None:
+    def __init__(
+        self,
+        epsilon: float,
+        num_heads: int,
+        head_dim: int,
+        *,
+        use_strided_z: bool = False,
+    ) -> None:
         self.epsilon = epsilon
         self.num_heads = num_heads
         self.head_dim = head_dim
         self.fused_op = _get_fused_op()
+        self.strided_z_fused_op = (
+            _get_strided_z_fused_op() if use_strided_z else None
+        )
         self.rmsnorm_gated_matcher = MatcherRMSNormGated(epsilon)
         # gfx12 keeps QuantFP8 on vLLM's native _C op. Do not require or
         # enable AITER's group quantization path.
@@ -55,6 +113,7 @@ class Gfx12AiterRMSNormGatedFp8GroupQuantPattern:
         quant_matcher = self.quant_matcher
         rmsnorm_gated_matcher = self.rmsnorm_gated_matcher
         fused_op = self.fused_op
+        strided_z_fused_op = self.strided_z_fused_op
 
         def norm_and_flatten_inputs(
             x: torch.Tensor,
@@ -158,6 +217,27 @@ class Gfx12AiterRMSNormGatedFp8GroupQuantPattern:
                 scales.reshape(num_tokens, num_heads),
             )
 
+        def replacement_strided_z(
+            x: torch.Tensor,
+            z: torch.Tensor,
+            weight: torch.Tensor,
+            num_tokens: int,
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            # Keep z in its original [tokens, 24, 128] QKVZ projection view.
+            # The guarded custom op falls back to the old clone path if its
+            # runtime strides do not match the exact measured contract.
+            assert strided_z_fused_op is not None
+            quantized, scales = strided_z_fused_op(
+                x=x.reshape(-1, head_dim),
+                weight=weight,
+                z=z,
+                eps=self.epsilon,
+            )
+            return (
+                quantized.reshape(num_tokens, hidden_dim),
+                scales.reshape(num_tokens, num_heads),
+            )
+
         x = torch.empty(
             7,
             num_heads,
@@ -192,6 +272,23 @@ class Gfx12AiterRMSNormGatedFp8GroupQuantPattern:
             device="cuda",
         )
         z_flat = torch.empty_like(x_flat)
+
+        # PatternMatcherPass tries entries in registration order. Register the
+        # clone-consuming pattern before the generic flat patterns; otherwise
+        # the latter can match only the post-clone subgraph and leave the z
+        # materialization in place.
+        if strided_z_fused_op is not None:
+            for pattern in (pattern_direct_merge, pattern_restore_then_merge):
+                pm.register_replacement(
+                    pattern,
+                    replacement_strided_z,
+                    [x, z_noncontiguous, weight],
+                    trace_fn,
+                    pattern_pass,
+                    extra_check=_is_small_token_strided_z_match,
+                    scalar_workaround={"num_tokens": 7},
+                )
+
         for pattern in (pattern_flat_direct_merge, pattern_flat_restore_then_merge):
             pm.register_replacement(
                 pattern,
@@ -203,7 +300,12 @@ class Gfx12AiterRMSNormGatedFp8GroupQuantPattern:
             )
 
         for pattern in (pattern_direct_merge, pattern_restore_then_merge):
-            for z_example in (z, z_noncontiguous):
+            z_examples = (
+                (z,)
+                if strided_z_fused_op is not None
+                else (z, z_noncontiguous)
+            )
+            for z_example in z_examples:
                 pm.register_replacement(
                     pattern,
                     replacement,
@@ -233,6 +335,20 @@ class RocmGfx12AiterGatedRMSNormQuantFusionPass(VllmPatternMatcherPass):
             GatedDeltaNetAttention,  # type: ignore[type-abstract]
         )
         shapes: set[tuple[int, int]] = set()
+        strided_z_shapes: set[tuple[int, int]] = set()
+        model_owns_strided_z = (
+            is_gfx1201_aiter_gdn_strided_z_available()
+            and _is_target_qwen36_config(config)
+        )
+        # Qwen's explicit M<=8 model path owns the strided-z specialization.
+        # Registering the clone-consuming compiler rewrite also changes the
+        # 9--8192 graph partitioning and regresses prefill even when its
+        # runtime guard falls back, so never enable that rewrite in production.
+        use_strided_z = False
+        from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
+            QwenGatedDeltaNetAttention,
+        )
+
         for layer in gdn_layers.values():
             num_heads = getattr(layer, "num_v_heads", None) or getattr(
                 layer, "num_heads", None
@@ -242,7 +358,18 @@ class RocmGfx12AiterGatedRMSNormQuantFusionPass(VllmPatternMatcherPass):
             )
             if num_heads is None or head_dim is None:
                 continue
-            shapes.add((num_heads // layer.tp_size, head_dim))
+            local_shape = (num_heads // layer.tp_size, head_dim)
+            shapes.add(local_shape)
+            if (
+                use_strided_z
+                and isinstance(layer, QwenGatedDeltaNetAttention)
+                and layer.tp_size == 2
+                and local_shape == (24, 128)
+            ):
+                strided_z_shapes.add(local_shape)
+
+        self._strided_z_enabled = bool(strided_z_shapes)
+        self._model_owns_strided_z = model_owns_strided_z
 
         for epsilon in (1e-5, 1e-6):
             for num_heads, head_dim in shapes:
@@ -251,6 +378,7 @@ class RocmGfx12AiterGatedRMSNormQuantFusionPass(VllmPatternMatcherPass):
                         epsilon,
                         num_heads,
                         head_dim,
+                        use_strided_z=(num_heads, head_dim) in strided_z_shapes,
                     ).register(self.patterns)
 
         self.dump_patterns(config, self.patterns)
@@ -269,4 +397,8 @@ class RocmGfx12AiterGatedRMSNormQuantFusionPass(VllmPatternMatcherPass):
         return self.hash_source(
             self,
             Gfx12AiterRMSNormGatedFp8GroupQuantPattern,
+            _is_target_qwen36_config,
+            _is_small_token_strided_z_match,
+            f"strided_z={self._strided_z_enabled}",
+            f"model_strided_z={self._model_owns_strided_z}",
         )

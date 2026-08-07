@@ -9,21 +9,54 @@
 
 # ruff: noqa: E501
 
+import importlib
+
 import torch
 
 from vllm.triton_utils import tl, triton
 
 from .index import prepare_chunk_indices
 
+_IS_GFX12X = bool(torch.version.hip) and importlib.import_module(
+    "vllm.platforms.rocm"
+).on_gfx12x()
 
-@triton.heuristics({"IS_VARLEN": lambda args: args["cu_seqlens"] is not None})
-@triton.autotune(
-    configs=[
+
+def _recompute_w_u_configs() -> list[triton.Config]:
+    """Return the upstream WY reconstruction search space."""
+    return [
         triton.Config({}, num_warps=num_warps, num_stages=num_stages)
         for num_warps in [2, 4, 8]
         for num_stages in [2, 3, 4]
-    ],
-    key=["H", "K", "V", "BT", "BK", "BV", "IS_VARLEN"],
+    ]
+
+
+def _prune_recompute_w_u_configs(configs, named_args, **kwargs):
+    """Pin only the measured Qwen TP2 gfx1201 configuration."""
+    args = {**named_args, **kwargs}
+    if not (
+        _IS_GFX12X
+        and args["H"] == 24
+        and args["Hg"] == 8
+        and args["K"] == 128
+        and args["V"] == 128
+        and args["BT"] == 64
+        and args["BK"] == 128
+        and args["BV"] == 128
+    ):
+        return configs
+    return [
+        config
+        for config in configs
+        if config.num_warps == 8 and config.num_stages == 3
+    ]
+
+
+@triton.heuristics({"IS_VARLEN": lambda args: args["cu_seqlens"] is not None})
+@triton.autotune(
+    configs=_recompute_w_u_configs(),
+    key=["H", "Hg", "K", "V", "BT", "BK", "BV", "IS_VARLEN"],
+    prune_configs_by={"early_config_prune": _prune_recompute_w_u_configs},
 )
 @triton.jit(do_not_specialize=["T"])
 def recompute_w_u_fwd_kernel(
@@ -132,8 +165,19 @@ def recompute_w_u_fwd(
     if chunk_indices is None and cu_seqlens is not None:
         chunk_indices = prepare_chunk_indices(cu_seqlens, BT)
     NT = triton.cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
-    BK = 64
-    BV = 64
+    # A single 128-wide K/V tile removes one loop iteration and reduces WY
+    # reconstruction by roughly 11--12% for the exact Qwen3.x TP2 shape on
+    # R9700.  Keep the generic 64-wide tiles for all other shapes/devices.
+    use_gfx12_qwen_tile = (
+        _IS_GFX12X
+        and H == 24
+        and Hg == 8
+        and K == 128
+        and V == 128
+        and BT == 64
+    )
+    BK = 128 if use_gfx12_qwen_tile else 64
+    BV = 128 if use_gfx12_qwen_tile else 64
     u = torch.empty_like(v)
     w = k.new_empty(B, T, H, K)
     recompute_w_u_fwd_kernel[(NT, B * H)](

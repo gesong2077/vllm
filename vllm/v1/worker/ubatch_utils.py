@@ -194,6 +194,15 @@ def _make_metadata_with_slice(
         else None
     )
 
+    if splits_first_request and num_computed_tokens_cpu is not None:
+        # A continuation ubatch starts after tokens from the same request have
+        # already been processed. Keep the CPU mirror consistent with
+        # ``seq_lens - query_lens``; GDN uses it to distinguish a truly fresh
+        # prefill from a prefix continuation without introducing a device sync.
+        # Clone first because the request slice is a view of the parent batch.
+        num_computed_tokens_cpu = num_computed_tokens_cpu.clone()
+        num_computed_tokens_cpu[0] += first_tok - start_locs[first_req]
+
     if splits_last_request:
         # NOTE: We use start_locs (the original query_start_loc_cpu) to calculate
         # the tokens skipped because query_start_loc_cpu might have been modified

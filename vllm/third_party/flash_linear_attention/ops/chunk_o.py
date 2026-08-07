@@ -10,6 +10,8 @@
 # ruff: noqa: E501
 
 
+import importlib
+
 import torch
 
 from vllm.triton_utils import tl, triton
@@ -20,6 +22,36 @@ from .utils import FLA_CHUNK_SIZE, check_shared_mem, is_nvidia_hopper
 
 BKV_LIST = [64, 128] if check_shared_mem() else [32, 64]
 NUM_WARPS = [2, 4] if is_nvidia_hopper else [2, 4, 8]
+_IS_GFX12X = bool(torch.version.hip) and importlib.import_module(
+    "vllm.platforms.rocm"
+).on_gfx12x()
+
+
+def _prune_chunk_o_configs(configs, named_args, **kwargs):
+    """Select the measured gfx1201 Qwen TP2 winner deterministically.
+
+    T=1 warmup autotuning previously selected different configs on the two TP
+    ranks. For long prefill that made one rank up to 7% slower, increasing the
+    synchronization wait at the following collective.
+    """
+    args = {**named_args, **kwargs}
+    if not _IS_GFX12X:
+        return configs
+    if not (
+        args["H"] == 24
+        and args["K"] == 128
+        and args["V"] == 128
+        and args["BT"] == 64
+    ):
+        return configs
+    return [
+        config
+        for config in configs
+        if config.kwargs["BK"] == 64
+        and config.kwargs["BV"] == 64
+        and config.num_warps == 2
+        and config.num_stages == 2
+    ]
 
 
 @triton.heuristics(
@@ -37,6 +69,7 @@ NUM_WARPS = [2, 4] if is_nvidia_hopper else [2, 4, 8]
         for num_stages in [2, 3, 4]
     ],
     key=["H", "K", "V", "BT"],
+    prune_configs_by={"early_config_prune": _prune_chunk_o_configs},
 )
 @triton.jit(do_not_specialize=["T"])
 def chunk_fwd_kernel_o(

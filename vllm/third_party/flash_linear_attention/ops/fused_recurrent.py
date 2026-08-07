@@ -198,7 +198,14 @@ def fused_recurrent_gated_delta_rule_fwd(
     num_stages = 3
     num_warps = 1
 
-    o = q.new_empty(NK, *v.shape)
+    # Continuous batching may include NULL_BLOCK_ID graph slots. Clear the
+    # small recurrent output once so those slots remain deterministic without
+    # bloating every valid-state program with a multi-token zero-store branch.
+    o = (
+        q.new_zeros(NK, *v.shape)
+        if ssm_state_indices is not None
+        else q.new_empty(NK, *v.shape)
+    )
     if inplace_final_state:
         final_state = initial_state
     else:

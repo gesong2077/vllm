@@ -306,13 +306,21 @@ class VllmFusionPatternMatcherPass(VllmPatternMatcherPass):
         self._pattern_replacements: list[VllmPatternReplacement] = []
 
     @enable_fake_mode
-    def register(self, pr: VllmPatternReplacement) -> None:
+    def register(
+        self,
+        pr: VllmPatternReplacement,
+        extra_check: Callable[[pm.Match], bool] | None = None,
+    ) -> None:
+        register_kwargs = {}
+        if extra_check is not None:
+            register_kwargs["extra_check"] = extra_check
         pm.register_replacement(
             pr.pattern,
             pr.replacement,
             pr.get_inputs(),
             self._trace_fn,
             self.pm_pass,
+            **register_kwargs,
         )
         self._pattern_replacements.append(pr)
 

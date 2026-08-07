@@ -7,6 +7,7 @@ import json
 import multiprocessing as mp
 import os
 import re
+import statistics
 import tempfile
 import time
 from datetime import datetime
@@ -18,7 +19,9 @@ from tqdm import tqdm
 from triton.compiler.errors import CompilationError
 
 from vllm.model_executor.layers.quantization.utils.fp8_utils import (
+    _parse_w8a8_block_fp8_config_map,
     _w8a8_triton_block_scaled_mm,
+    select_w8a8_block_fp8_config,
 )
 from vllm.platforms import current_platform
 from vllm.triton_utils import triton
@@ -101,6 +104,18 @@ def w8a8_block_matmul(
     else:
         raise RuntimeError("Currently, only support tune w8a8 block fp8 kernel.")
 
+    is_r9700 = current_platform.get_device_name().endswith("R9700")
+    use_scalar_b_scale = (
+        is_r9700
+        and os.getenv(
+            "VLLM_ROCM_GFX1201_BLOCK_FP8_SCALAR_B_SCALE", "True"
+        ).lower()
+        in ("true", "1")
+        and config["BLOCK_SIZE_M"] <= 64
+        and config["BLOCK_SIZE_N"] <= block_n
+        and block_n % config["BLOCK_SIZE_N"] == 0
+    )
+
     compiled_kernel = kernel[grid](
         A,
         B,
@@ -122,6 +137,12 @@ def w8a8_block_matmul(
         As.stride(-1),
         Bs.stride(1),
         Bs.stride(0),
+        EVEN_M=M % config["BLOCK_SIZE_M"] == 0,
+        EVEN_N=N % config["BLOCK_SIZE_N"] == 0,
+        EVEN_K=K % config["BLOCK_SIZE_K"] == 0,
+        CONTIGUOUS_FAST_PATH=is_r9700,
+        SCALAR_B_SCALE=use_scalar_b_scale,
+        OPAQUE_COMBINED_SCALE=False,
         **config,
     )
 
@@ -150,6 +171,7 @@ def get_compiled_kernel_resources(compiled_kernel: Any) -> dict[str, Any]:
         "num_stages": getattr(metadata, "num_stages", None),
         "waves_per_eu": getattr(metadata, "waves_per_eu", None),
         "matrix_instr_nonkdim": getattr(metadata, "matrix_instr_nonkdim", None),
+        "kpack": getattr(metadata, "kpack", None),
         "num_ctas": getattr(metadata, "num_ctas", None),
         "wmma_instructions": len(re.findall(r"\bv_wmma_", asm)),
     }
@@ -221,6 +243,12 @@ def get_configs_rdna4_prefill():
         # BLOCK_M, BLOCK_N, BLOCK_K, num_warps
         (32, 128, 128, 4),
         (32, 128, 128, 8),
+        # Keep the 256-column activation/scale reuse while halving the
+        # per-thread accumulator footprint versus 64x256.  The original
+        # focused prefill sweep omitted this cross-product even though it is
+        # especially relevant to the short-K, very-wide gate projection.
+        (32, 256, 128, 4),
+        (32, 256, 128, 8),
         (64, 64, 128, 4),
         (64, 128, 64, 4),
         (64, 128, 64, 8),
@@ -281,6 +309,58 @@ def get_configs_rdna4_prefill():
     return configs
 
 
+def get_configs_rdna4_wave_occupancy():
+    """Explore gfx1201 tiles and K packing omitted by the first sweep.
+
+    The production 128x128 tile retains good operand reuse but consumes about
+    227 VGPRs.  Narrow-N tiles can lower accumulator pressure enough to admit
+    another resident wave/block, while ``kpack=2`` changes how Triton packs
+    FP8 operands for RDNA WMMA.  Keep this as a separate focused space so the
+    reproducible production sweep does not silently grow by hundreds of
+    compile candidates.
+    """
+    geometries = [
+        # BLOCK_M, BLOCK_N, BLOCK_K, num_warps
+        (16, 128, 128, 2),
+        (16, 128, 128, 4),
+        (32, 64, 128, 2),
+        (32, 64, 128, 4),
+        (64, 64, 128, 4),
+        (64, 128, 128, 4),
+        (128, 64, 128, 4),
+        (128, 64, 128, 8),
+        (128, 128, 128, 8),
+        (256, 64, 128, 8),
+    ]
+    compiler_hints = [
+        # matrix_instr_nonkdim, waves_per_eu
+        (0, 0),
+        (16, 0),
+        (0, 2),
+        (16, 2),
+    ]
+    configs = []
+    for block_m, block_n, block_k, num_warps in geometries:
+        for group_size in [8, 32]:
+            for matrix_instr_nonkdim, waves_per_eu in compiler_hints:
+                for kpack in [1, 2]:
+                    configs.append(
+                        {
+                            "BLOCK_SIZE_M": block_m,
+                            "BLOCK_SIZE_N": block_n,
+                            "BLOCK_SIZE_K": block_k,
+                            "GROUP_SIZE_M": group_size,
+                            "num_warps": num_warps,
+                            "num_stages": 1,
+                            "matrix_instr_nonkdim": matrix_instr_nonkdim,
+                            "waves_per_eu": waves_per_eu,
+                            "kpack": kpack,
+                            "num_ctas": 1,
+                        }
+                    )
+    return configs
+
+
 def get_weight_shapes(tp_size, model):
     if model in ("qwen3_5_27b", "qwen3_6_27b"):
         if tp_size != 2:
@@ -326,6 +406,38 @@ def get_weight_shapes(tp_size, model):
 
 class CandidateIncorrectError(RuntimeError):
     pass
+
+
+def sample_block_fp8_reference(
+    A,
+    B,
+    As,
+    Bs,
+    block_size,
+    sample_rows,
+    sample_cols,
+    out_dtype,
+):
+    """Compute an independent FP32 reference for sampled output elements."""
+    block_n, block_k = block_size
+    sampled_a = A.index_select(0, sample_rows).float()
+    sampled_b = B.index_select(0, sample_cols).float()
+    sampled_as = As.index_select(0, sample_rows).float()
+    sampled_bs = Bs.index_select(0, sample_cols // block_n).float()
+    reference = torch.zeros(
+        (sample_rows.numel(), sample_cols.numel()),
+        dtype=torch.float32,
+        device=A.device,
+    )
+    for k_group, k_start in enumerate(range(0, A.shape[1], block_k)):
+        k_end = min(k_start + block_k, A.shape[1])
+        partial = sampled_a[:, k_start:k_end] @ sampled_b[:, k_start:k_end].T
+        reference += (
+            partial
+            * sampled_as[:, k_group, None]
+            * sampled_bs[:, k_group][None, :]
+        )
+    return reference.to(out_dtype)
 
 
 def benchmark_config(
@@ -402,6 +514,9 @@ def tune(
     input_type,
     baseline_config,
     weight_scale_dtype,
+    verification_repeats,
+    verification_iters,
+    min_speedup,
 ):
     factor_for_scale = 1e-2
 
@@ -438,7 +553,17 @@ def tune(
     sample_cols = torch.linspace(
         0, N - 1, min(N, 32), device="cuda", dtype=torch.long
     )
-    baseline_time, baseline_resources, reference_sample = benchmark_config(
+    reference_sample = sample_block_fp8_reference(
+        A,
+        B,
+        As,
+        Bs,
+        block_size,
+        sample_rows,
+        sample_cols,
+        out_dtype,
+    )
+    baseline_time, baseline_resources, _ = benchmark_config(
         A,
         B,
         As,
@@ -447,6 +572,7 @@ def tune(
         baseline_config,
         out_dtype,
         num_iters=10,
+        reference_sample=reference_sample,
         sample_rows=sample_rows,
         sample_cols=sample_cols,
     )
@@ -486,11 +612,52 @@ def tune(
             best_time = kernel_time
             best_config = config
             best_resources = resources
+
+    def verify_config(config):
+        timings = []
+        resources = None
+        for _ in range(verification_repeats):
+            timing, resources, _ = benchmark_config(
+                A,
+                B,
+                As,
+                Bs,
+                block_size,
+                config,
+                out_dtype,
+                num_iters=verification_iters,
+                reference_sample=reference_sample,
+                sample_rows=sample_rows,
+                sample_cols=sample_cols,
+            )
+            timings.append(timing)
+        return statistics.median(timings), resources, timings
+
+    verified_baseline, baseline_resources, baseline_timings = verify_config(
+        baseline_config
+    )
+    if best_config == baseline_config:
+        verified_best = verified_baseline
+        best_resources = baseline_resources
+        best_timings = list(baseline_timings)
+    else:
+        verified_best, best_resources, best_timings = verify_config(best_config)
+
+    verified_speedup = verified_baseline / verified_best
+    if verified_speedup < min_speedup:
+        best_config = baseline_config
+        verified_best = verified_baseline
+        best_resources = baseline_resources
+        best_timings = list(baseline_timings)
+        verified_speedup = 1.0
+
+    baseline_time = verified_baseline
+    best_time = verified_best
     now = datetime.now()
     print(
         f"{now.ctime()}] Completed tuning for M={M}, N={N}, K={K}: "
         f"baseline={baseline_time:.2f}us best={best_time:.2f}us "
-        f"speedup={baseline_time / best_time:.3f}x rejected={rejected} "
+        f"verified_speedup={verified_speedup:.3f}x rejected={rejected} "
         f"config={best_config} resources={best_resources}"
     )
     return {
@@ -500,7 +667,9 @@ def tune(
         "config": best_config,
         "best_us": best_time,
         "baseline_us": baseline_time,
-        "speedup": baseline_time / best_time,
+        "speedup": verified_speedup,
+        "baseline_timings_us": baseline_timings,
+        "best_timings_us": best_timings,
         "resources": best_resources,
         "baseline_config": baseline_config,
         "baseline_resources": baseline_resources,
@@ -547,8 +716,8 @@ def load_baseline_config(args, M, N, K):
         print(f"Baseline JSON not found at {config_path}; using fallback config")
         return get_fallback_config(args.block_n, args.block_k)
     with config_path.open() as f:
-        configs = {int(key): value for key, value in json.load(f).items()}
-    return configs[min(configs, key=lambda batch: abs(batch - M))]
+        configs = _parse_w8a8_block_fp8_config_map(json.load(f))
+    return select_w8a8_block_fp8_config(configs, M)
 
 
 def atomic_write_json(path: Path, value: Any) -> None:
@@ -609,6 +778,8 @@ def merge_and_save_configs(args, results) -> None:
 
 
 def get_search_space(name):
+    if name == "rdna4_wave_occupancy":
+        return get_configs_rdna4_wave_occupancy()
     if name == "rdna4_prefill":
         return get_configs_rdna4_prefill()
     if name == "rdna4_quick":
@@ -658,6 +829,9 @@ def tune_on_gpu(args_dict):
                 input_type,
                 baseline_config,
                 weight_scale_dtype,
+                args.verification_repeats,
+                args.verification_iters,
+                args.min_speedup,
             )
         )
         torch.cuda.empty_cache()
@@ -772,7 +946,12 @@ Then copy to model_executor/layers/quantization/utils/configs
     )
     parser.add_argument(
         "--search-space",
-        choices=["full", "rdna4_quick", "rdna4_prefill"],
+        choices=[
+            "full",
+            "rdna4_quick",
+            "rdna4_prefill",
+            "rdna4_wave_occupancy",
+        ],
         default="full",
     )
     parser.add_argument("--input-type", type=str, choices=["fp8"], default="fp8")
@@ -815,7 +994,30 @@ Then copy to model_executor/layers/quantization/utils/configs
     )
     parser.add_argument("--save-path", type=str, default="./")
     parser.add_argument("--report-path", type=str)
+    parser.add_argument(
+        "--verification-repeats",
+        type=int,
+        default=5,
+        help="Median repetitions used to accept the winning configuration.",
+    )
+    parser.add_argument(
+        "--verification-iters",
+        type=int,
+        default=20,
+        help="Timed launches in each final verification repetition.",
+    )
+    parser.add_argument(
+        "--min-speedup",
+        type=float,
+        default=1.03,
+        help="Minimum verified speedup required to publish a new config.",
+    )
     parser.add_argument("--print-search-space", action="store_true")
     args = parser.parse_args()
+
+    if args.min_speedup < 1.0:
+        parser.error("--min-speedup is a ratio and must be at least 1.0")
+    if args.verification_repeats < 1 or args.verification_iters < 1:
+        parser.error("verification repeats and iterations must be positive")
 
     main(args)

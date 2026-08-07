@@ -194,3 +194,65 @@ def test_fused_sigmoid_gating_delta_rule_update_spec(
     torch.testing.assert_close(
         last_recurrent_state, last_recurrent_state_ref, atol=1e-2, rtol=1e-2
     )
+
+
+def test_continuous_batching_null_state_output_is_zero() -> None:
+    """NULL_BLOCK_ID must not expose uninitialized graph-replay output."""
+    torch.set_default_device(DEVICE)
+    set_random_seed(0)
+    num_tokens, num_k_heads, num_v_heads = 1, 1, 2
+    head_k_dim = head_v_dim = 16
+    dtype = torch.bfloat16
+
+    query = torch.rand(
+        1, num_tokens, num_k_heads, head_k_dim, dtype=dtype
+    )
+    key = torch.rand_like(query)
+    value = torch.rand(
+        1, num_tokens, num_v_heads, head_v_dim, dtype=dtype
+    )
+    A_log = torch.rand(num_v_heads, dtype=dtype)
+    dt_bias = torch.rand(num_v_heads, dtype=dtype)
+    a = torch.rand(num_tokens, num_v_heads, dtype=dtype)
+    b = torch.rand_like(a)
+    initial_state = torch.rand(
+        2,
+        num_v_heads,
+        head_k_dim,
+        head_v_dim,
+        dtype=dtype,
+    )
+    null_state_indices = torch.zeros(num_tokens, dtype=torch.int32)
+    cu_seqlens = torch.tensor([0, num_tokens], dtype=torch.int32)
+
+    beta = b.sigmoid()
+    g = -A_log.float().exp() * F.softplus(a.float() + dt_bias)
+    recurrent_output, _ = fused_recurrent_gated_delta_rule(
+        q=query,
+        k=key,
+        v=value,
+        g=g.unsqueeze(0),
+        beta=beta.unsqueeze(0),
+        initial_state=initial_state.clone(),
+        inplace_final_state=True,
+        ssm_state_indices=null_state_indices,
+        cu_seqlens=cu_seqlens,
+        use_qk_l2norm_in_kernel=True,
+    )
+    fused_output, _ = fused_sigmoid_gating_delta_rule_update(
+        A_log=A_log,
+        a=a,
+        b=b,
+        dt_bias=dt_bias,
+        q=query,
+        k=key,
+        v=value,
+        initial_state=initial_state.clone(),
+        inplace_final_state=True,
+        ssm_state_indices=null_state_indices,
+        cu_seqlens=cu_seqlens,
+        use_qk_l2norm_in_kernel=True,
+    )
+
+    assert torch.count_nonzero(recurrent_output) == 0
+    assert torch.count_nonzero(fused_output) == 0

@@ -8,6 +8,9 @@
 
 #include <stdexcept>
 #include <algorithm>
+#include <cstdint>
+#include <cstdlib>
+#include <string>
 
 #include "../cuda_compat.h"
 #include "dispatch_utils.h"
@@ -75,6 +78,182 @@ bool on_gfx1151() {
     const auto* dprops = at::cuda::getCurrentDeviceProperties();
     const std::string device_arch = dprops->gcnArchName;
     return device_arch.find("gfx1151") != std::string::npos;
+  }();
+  return result;
+}
+
+// Debug-only selector for tuning the gfx1201 batch-one block-FP8 kernel.
+// Every value keeps the production implementation available in the same
+// binary, which makes shape sweeps reproducible without rebuilding vLLM.
+// Unknown values deliberately fall back to the production configuration.
+enum class Gfx12BlockFp8SkinnyConfig {
+  P16_Y2_U2,
+  P16_Y1_U2,
+  P16_Y4_U2,
+  P16_Y2_U1,
+  P16_Y2_U4,
+  P8_Y2_U2,
+  P8_Y4_U2,
+  P16_Y2_C32_U1,
+};
+
+enum class Gfx12BlockFp8SkinnyMtpConfig {
+  PRODUCTION,
+  P16_Y2_U2,
+  P16_Y4_U1,
+  P8_Y2_U1,
+  P8_Y2_U2,
+};
+
+enum class Gfx12PreshuffledPtpcSkinnyConfig {
+  AUTO,
+  P16_Y2_U2,
+  P16_Y4_U2,
+  P16_Y4_U1,
+  P16_Y2_U4,
+  P8_Y4_U2,
+  P16_Y8_U1,
+  P8_Y8_U1,
+  P8_Y8_U2,
+  P4_Y8_U2,
+  PHYSICAL16_W8,
+  PHYSICAL16_W16,
+};
+
+// Debug selector for the TP-sharded BF16 vocabulary projection. The default
+// preserves the upstream gfx1x kernel; alternatives are compiled into the
+// same binary so gfx1201 can be tuned without rebuilding between samples.
+enum class Gfx12Bf16LmHeadConfig {
+  P16_Y2_U2,
+  P16_Y4_U1,
+  P16_Y4_U2,
+  P16_Y2_U4,
+  P16_Y1_U4,
+};
+
+Gfx12BlockFp8SkinnyConfig gfx12_block_fp8_skinny_config() {
+  static const auto result = [] {
+    const char* value = std::getenv("VLLM_ROCM_GFX1201_FP8_SKINNY_CONFIG");
+    if (value == nullptr) return Gfx12BlockFp8SkinnyConfig::P16_Y2_U2;
+    const std::string config(value);
+    if (config == "p16_y1_u2") return Gfx12BlockFp8SkinnyConfig::P16_Y1_U2;
+    if (config == "p16_y4_u2") return Gfx12BlockFp8SkinnyConfig::P16_Y4_U2;
+    if (config == "p16_y2_u1") return Gfx12BlockFp8SkinnyConfig::P16_Y2_U1;
+    if (config == "p16_y2_u4") return Gfx12BlockFp8SkinnyConfig::P16_Y2_U4;
+    if (config == "p8_y2_u2") return Gfx12BlockFp8SkinnyConfig::P8_Y2_U2;
+    if (config == "p8_y4_u2") return Gfx12BlockFp8SkinnyConfig::P8_Y4_U2;
+    if (config == "p16_y2_c32_u1")
+      return Gfx12BlockFp8SkinnyConfig::P16_Y2_C32_U1;
+    return Gfx12BlockFp8SkinnyConfig::P16_Y2_U2;
+  }();
+  return result;
+}
+
+Gfx12BlockFp8SkinnyMtpConfig gfx12_block_fp8_skinny_mtp_config() {
+  static const auto result = [] {
+    const char* value =
+        std::getenv("VLLM_ROCM_GFX1201_FP8_SKINNY_MTP_CONFIG");
+    if (value == nullptr) return Gfx12BlockFp8SkinnyMtpConfig::PRODUCTION;
+    const std::string config(value);
+    if (config == "p16_y2_u2")
+      return Gfx12BlockFp8SkinnyMtpConfig::P16_Y2_U2;
+    if (config == "p16_y4_u1")
+      return Gfx12BlockFp8SkinnyMtpConfig::P16_Y4_U1;
+    if (config == "p8_y2_u1")
+      return Gfx12BlockFp8SkinnyMtpConfig::P8_Y2_U1;
+    if (config == "p8_y2_u2")
+      return Gfx12BlockFp8SkinnyMtpConfig::P8_Y2_U2;
+    return Gfx12BlockFp8SkinnyMtpConfig::PRODUCTION;
+  }();
+  return result;
+}
+
+Gfx12PreshuffledPtpcSkinnyConfig
+gfx12_preshuffled_ptpc_skinny_config() {
+  static const auto result = [] {
+    const char* value = std::getenv(
+        "VLLM_ROCM_GFX1201_PRESHUFFLED_FP8_SKINNY_CONFIG");
+    if (value == nullptr)
+      return Gfx12PreshuffledPtpcSkinnyConfig::P8_Y4_U2;
+    const std::string config(value);
+    if (config == "auto") return Gfx12PreshuffledPtpcSkinnyConfig::AUTO;
+    if (config == "p16_y2_u2")
+      return Gfx12PreshuffledPtpcSkinnyConfig::P16_Y2_U2;
+    if (config == "p16_y4_u1")
+      return Gfx12PreshuffledPtpcSkinnyConfig::P16_Y4_U1;
+    if (config == "p16_y2_u4")
+      return Gfx12PreshuffledPtpcSkinnyConfig::P16_Y2_U4;
+    if (config == "p8_y4_u2")
+      return Gfx12PreshuffledPtpcSkinnyConfig::P8_Y4_U2;
+    if (config == "p16_y8_u1")
+      return Gfx12PreshuffledPtpcSkinnyConfig::P16_Y8_U1;
+    if (config == "p8_y8_u1")
+      return Gfx12PreshuffledPtpcSkinnyConfig::P8_Y8_U1;
+    if (config == "p8_y8_u2")
+      return Gfx12PreshuffledPtpcSkinnyConfig::P8_Y8_U2;
+    if (config == "p4_y8_u2")
+      return Gfx12PreshuffledPtpcSkinnyConfig::P4_Y8_U2;
+    if (config == "physical16_w8")
+      return Gfx12PreshuffledPtpcSkinnyConfig::PHYSICAL16_W8;
+    if (config == "physical16_w16")
+      return Gfx12PreshuffledPtpcSkinnyConfig::PHYSICAL16_W16;
+    return Gfx12PreshuffledPtpcSkinnyConfig::P8_Y4_U2;
+  }();
+  return result;
+}
+
+Gfx12PreshuffledPtpcSkinnyConfig gfx12_row_major_ptpc_skinny_config() {
+  static const auto result = [] {
+    const char* value =
+        std::getenv("VLLM_ROCM_GFX1201_ROW_MAJOR_FP8_SKINNY_CONFIG");
+    if (value == nullptr)
+      return Gfx12PreshuffledPtpcSkinnyConfig::P16_Y2_U2;
+    const std::string config(value);
+    if (config == "p16_y4_u2")
+      return Gfx12PreshuffledPtpcSkinnyConfig::P16_Y4_U2;
+    if (config == "p16_y4_u1")
+      return Gfx12PreshuffledPtpcSkinnyConfig::P16_Y4_U1;
+    if (config == "p16_y2_u4")
+      return Gfx12PreshuffledPtpcSkinnyConfig::P16_Y2_U4;
+    if (config == "p8_y4_u2")
+      return Gfx12PreshuffledPtpcSkinnyConfig::P8_Y4_U2;
+    if (config == "p16_y8_u1")
+      return Gfx12PreshuffledPtpcSkinnyConfig::P16_Y8_U1;
+    if (config == "p8_y8_u1")
+      return Gfx12PreshuffledPtpcSkinnyConfig::P8_Y8_U1;
+    if (config == "p8_y8_u2")
+      return Gfx12PreshuffledPtpcSkinnyConfig::P8_Y8_U2;
+    if (config == "p4_y8_u2")
+      return Gfx12PreshuffledPtpcSkinnyConfig::P4_Y8_U2;
+    // physical16 values are deliberately not accepted: those kernels require
+    // AITER's offline-preshuffled allocation and would misinterpret an
+    // ordinary contiguous [N,K] checkpoint.
+    return Gfx12PreshuffledPtpcSkinnyConfig::P16_Y2_U2;
+  }();
+  return result;
+}
+
+bool gfx12_block_fp8_skinny_scale_dedup() {
+  static const bool result = [] {
+    const char* value =
+        std::getenv("VLLM_ROCM_GFX1201_FP8_SKINNY_SCALE_DEDUP");
+    if (value == nullptr) return false;
+    const std::string enabled(value);
+    return enabled == "1" || enabled == "true" || enabled == "True";
+  }();
+  return result;
+}
+
+Gfx12Bf16LmHeadConfig gfx12_bf16_lm_head_config() {
+  static const auto result = [] {
+    const char* value = std::getenv("VLLM_ROCM_GFX1201_BF16_LM_HEAD_CONFIG");
+    if (value == nullptr) return Gfx12Bf16LmHeadConfig::P16_Y2_U2;
+    const std::string config(value);
+    if (config == "p16_y4_u1") return Gfx12Bf16LmHeadConfig::P16_Y4_U1;
+    if (config == "p16_y4_u2") return Gfx12Bf16LmHeadConfig::P16_Y4_U2;
+    if (config == "p16_y2_u4") return Gfx12Bf16LmHeadConfig::P16_Y2_U4;
+    if (config == "p16_y1_u4") return Gfx12Bf16LmHeadConfig::P16_Y1_U4;
+    return Gfx12Bf16LmHeadConfig::P16_Y2_U2;
   }();
   return result;
 }
@@ -156,7 +335,7 @@ __device__ __forceinline__ __hip_bfloat162 __float22s2_rn(float2 v) {
 }
 
 template <typename T>
-__device__ __forceinline__ T loadnt(T* addr) {
+__device__ __forceinline__ T loadnt(const T* addr) {
   return __builtin_nontemporal_load(addr);
 }
 
@@ -1278,6 +1457,25 @@ torch::Tensor wvSplitK(const at::Tensor& in_a, const at::Tensor& in_b,
       else                                                                  \
         WVSPLITK_CFG(/*THRDS=*/32, /*WVPRGRP=*/16, /*YTILE=*/1, /*UNRL=*/1, \
                      __N)                                                   \
+    } else if (on_gfx12() && __N == 1 && M_in >= 32768) {                  \
+      switch (gfx12_bf16_lm_head_config()) {                               \
+        case Gfx12Bf16LmHeadConfig::P16_Y4_U1:                             \
+          WVSPLITK_CFG(32, 16, 4, 1, __N)                                  \
+          break;                                                           \
+        case Gfx12Bf16LmHeadConfig::P16_Y4_U2:                             \
+          WVSPLITK_CFG(32, 16, 4, 2, __N)                                  \
+          break;                                                           \
+        case Gfx12Bf16LmHeadConfig::P16_Y2_U4:                             \
+          WVSPLITK_CFG(32, 16, 2, 4, __N)                                  \
+          break;                                                           \
+        case Gfx12Bf16LmHeadConfig::P16_Y1_U4:                             \
+          WVSPLITK_CFG(32, 16, 1, 4, __N)                                  \
+          break;                                                           \
+        case Gfx12Bf16LmHeadConfig::P16_Y2_U2:                             \
+        default:                                                           \
+          WVSPLITK_CFG(32, 16, 2, 2, __N)                                  \
+          break;                                                           \
+      }                                                                    \
     } else if (on_gfx1x()) { /* gfx1100/gfx1150/GFX12, wave32 */            \
       WVSPLIT_TILE_CFG(/*THRDS=*/32, /*WVPRGRP=*/16, _sYT, __N)             \
     } else { /* GFX9, wave64 */                                             \
@@ -1889,7 +2087,9 @@ torch::Tensor wvSplitKrc(const at::Tensor& in_a, const at::Tensor& in_b,
 
 #if defined(__HIP__MI3XX__) || defined(__GFX12__)
 template <typename scalar_t, typename fp8_t, int THRDS, int YTILE, int WvPrGrp,
-          int A_CHUNK, int UNRL, int N, bool BLOCK_SCALE = false>
+          int A_CHUNK, int UNRL, int N, bool BLOCK_SCALE = false,
+          bool DEDUP_BLOCK_SCALE = false, bool PRESHUFFLED_PTPC = false,
+          bool ROW_MAJOR_PTPC = false>
 __global__ void __launch_bounds__(WvPrGrp* THRDS)
     wvSplitKQ_hf_sml_(const int K, const int Kap, const int Kbp, const int M,
                       const int Bx, const int By, const fp8_t* B,
@@ -1931,8 +2131,9 @@ __global__ void __launch_bounds__(WvPrGrp* THRDS)
 
   uint32_t m = (blockIdx.x * _WvPrGrp + (threadIdx.y % _WvPrGrp)) * YTILE;
 
-  float sA = BLOCK_SCALE ? 1.0f : *s_A;
-  float sB = BLOCK_SCALE ? 1.0f : *s_B;
+  constexpr bool PER_TOKEN_PER_CHANNEL = PRESHUFFLED_PTPC || ROW_MAJOR_PTPC;
+  float sA = (BLOCK_SCALE || PER_TOKEN_PER_CHANNEL) ? 1.0f : *s_A;
+  float sB = (BLOCK_SCALE || PER_TOKEN_PER_CHANNEL) ? 1.0f : *s_B;
 
   while (m < M) {
   #ifdef __GFX12__
@@ -1951,10 +2152,35 @@ __global__ void __launch_bounds__(WvPrGrp* THRDS)
       for (uint32_t k2 = 0; k2 < UNRL; k2++) {
         uint32_t k = k1 + k2 * THRDS * A_CHUNK;
         uint32_t k_ = k + threadIdx.x * A_CHUNK;
-        const fp8_t* B_ = &B[min__(k_, K - A_CHUNK)];
-  #pragma unroll
+        const uint32_t logical_k = min__(k_, K - A_CHUNK);
+        const fp8_t* B_ = &B[logical_k];
+#pragma unroll
         for (uint32_t y = 0; y < YTILE; ++y) {
-          bigB[y][k2].h8 = (loadnt((scalar8*)(&B_[min__(y + m, M - 1) * Kbp])));
+          const uint32_t logical_m = min__(y + m, M - 1);
+          const fp8_t* row;
+          if constexpr (PRESHUFFLED_PTPC) {
+            // AITER shuffle_weight(..., layout=(16,16)) stores each logical
+            // row's 16 adjacent K values contiguously inside a 16x16 block.
+            // k_ is A_CHUNK-aligned and this path instantiates A_CHUNK=16.
+            const uint64_t shuffled_offset =
+                static_cast<uint64_t>(logical_m / 16) * K * 16 +
+                static_cast<uint64_t>(logical_k / 32) * 512 +
+                static_cast<uint64_t>((logical_k % 32) / 16) * 256 +
+                static_cast<uint64_t>(logical_m % 16) * 16;
+            row = &B[shuffled_offset];
+          } else {
+            row = &B_[logical_m * Kbp];
+          }
+          if constexpr (A_CHUNK == 32) {
+            // Clang lowers a 32-byte nontemporal vector load poorly on
+            // gfx1201.  Keep the wider scale/dot grouping while issuing the
+            // same pair of coalesced 16-byte transactions as the production
+            // A_CHUNK=16 kernel.
+            bigB[y][k2].l2[0] = loadnt((const intx4*)row);
+            bigB[y][k2].l2[1] = loadnt((const intx4*)(row + 16));
+          } else {
+            bigB[y][k2].h8 = loadnt((const scalar8*)row);
+          }
         }
       }
 
@@ -1975,15 +2201,82 @@ __global__ void __launch_bounds__(WvPrGrp* THRDS)
         const uint32_t scale_k =
             (k1 + k2 * THRDS * A_CHUNK + threadIdx.x * A_CHUNK) / 128;
         const bool valid_scale = scale_k < (K / 128);
-        for (uint32_t n = 0; n < N; n++) {
+        if constexpr (BLOCK_SCALE && DEDUP_BLOCK_SCALE) {
+  #ifdef __GFX12__
+          // A_CHUNK=16 means every adjacent eight lanes consume the same
+          // 128-element scale block.  Let the group leader issue the global
+          // load and broadcast it within the wave instead of issuing eight
+          // identical loads.  gfx12 launches this kernel with wave32.
+          const int lane = threadIdx.x & 31;
+          const int scale_leader = lane & ~7;
+          const bool leader = (lane & 7) == 0;
+          const int k_blocks = K / 128;
+          float weight_scales[YTILE] = {};
+          if (valid_scale && leader) {
+            weight_scales[0] = s_B[(m / 128) * k_blocks + scale_k];
+          }
+          weight_scales[0] = __shfl(weight_scales[0], scale_leader);
+          if constexpr (YTILE == 2) {
+            // m is always YTILE-aligned and 128 is divisible by two, so both
+            // output rows share one weight-scale row.  Reuse both the load and
+            // the scale product below.
+            weight_scales[1] = weight_scales[0];
+          } else {
+    #pragma unroll
+            for (int y = 1; y < YTILE; ++y) {
+              if (valid_scale && leader) {
+                weight_scales[y] =
+                    s_B[((m + y) / 128) * k_blocks + scale_k];
+              }
+              weight_scales[y] = __shfl(weight_scales[y], scale_leader);
+            }
+          }
+
+    #pragma unroll
+          for (uint32_t n = 0; n < N; n++) {
+            float activation_scale = 0.0f;
+            if (valid_scale && leader) {
+              activation_scale = s_A[n * k_blocks + scale_k];
+            }
+            activation_scale = __shfl(activation_scale, scale_leader);
+            float scale_products[YTILE];
+            if constexpr (YTILE == 2) {
+              scale_products[0] = activation_scale * weight_scales[0];
+              scale_products[1] = scale_products[0];
+            } else {
+    #pragma unroll
+              for (int y = 0; y < YTILE; ++y) {
+                scale_products[y] = activation_scale * weight_scales[y];
+              }
+            }
+    #pragma unroll
+            for (int y = 0; y < YTILE; ++y) {
+              if (valid_scale) {
+      #pragma unroll
+                for (int i = 0; i < A_CHUNK / 4; i++) {
+                  const float dot = __builtin_amdgcn_dot4_f32_fp8_fp8(
+                      bigA[n][k2].i[i], bigB[y][k2].i[i], 0.0f);
+                  sum[n][y] += dot * scale_products[y];
+                }
+              }
+            }
+          }
+  #endif
+        } else {
+          for (uint32_t n = 0; n < N; n++) {
   #ifdef __GFX12__
           // gfx12: 4 x dot4 per A_CHUNK=16 bytes (4 FP8 per dot4)
           for (int y = 0; y < YTILE; ++y) {
             if constexpr (BLOCK_SCALE) {
               if (valid_scale) {
                 const int k_blocks = K / 128;
+                // For YTILE=2, m is even and the two adjacent output rows can
+                // never cross a 128-row scale-block boundary.  Spell out the
+                // shared row so LLVM can CSE the weight-scale load and scale
+                // product across y=0/1 without adding wave shuffles.
+                const uint32_t scale_m = YTILE == 2 ? m : m + y;
                 const float scale = s_A[n * k_blocks + scale_k] *
-                                    s_B[((m + y) / 128) * k_blocks + scale_k];
+                                    s_B[(scale_m / 128) * k_blocks + scale_k];
     #pragma unroll
                 for (int i = 0; i < A_CHUNK / 4; i++) {
                   const float dot = __builtin_amdgcn_dot4_f32_fp8_fp8(
@@ -2009,6 +2302,7 @@ __global__ void __launch_bounds__(WvPrGrp* THRDS)
             }
           }
   #endif
+          }
         }
       }
     }
@@ -2070,9 +2364,12 @@ __global__ void __launch_bounds__(WvPrGrp* THRDS)
           if (y + m >= M) break;  // To avoid mem access fault.
   #ifdef __GFX12__
           float result = sum[n][y] * sA * sB;
-  #else
+#else
           float result = sum[n][y][0] * sA * sB;
-  #endif
+#endif
+          if constexpr (PER_TOKEN_PER_CHANNEL) {
+            result *= s_A[n] * s_B[m + y];
+          }
           if constexpr (std::is_same_v<scalar_t, half>) {
             result += __half2float(biases[n][y]);
           } else if constexpr (std::is_same_v<scalar_t, __hip_bfloat16>) {
@@ -2088,7 +2385,9 @@ __global__ void __launch_bounds__(WvPrGrp* THRDS)
 }
 #else   // !defined(__HIP__MI3XX__) && !defined(__GFX12__)
 template <typename scalar_t, typename fp8_t, int THRDS, int YTILE, int WvPrGrp,
-          int A_CHUNK, int UNRL, int N, bool BLOCK_SCALE = false>
+          int A_CHUNK, int UNRL, int N, bool BLOCK_SCALE = false,
+          bool DEDUP_BLOCK_SCALE = false, bool PRESHUFFLED_PTPC = false,
+          bool ROW_MAJOR_PTPC = false>
 __global__ void wvSplitKQ_hf_sml_(const int K, const int Kap, const int Kbp,
                                   const int M, const int Bx, const int By,
                                   const fp8_t* B, const fp8_t* __restrict__ A,
@@ -2102,7 +2401,9 @@ __global__ void wvSplitKQ_hf_sml_(const int K, const int Kap, const int Kbp,
 
 #if defined(__HIP__MI3XX__) || defined(__GFX12__)
 template <typename scalar_t, typename fp8_t, int THRDS, int YTILE, int WvPrGrp,
-          int A_CHUNK, int UNRL, int N, bool BLOCK_SCALE = false>
+          int A_CHUNK, int UNRL, int N, bool BLOCK_SCALE = false,
+          bool DEDUP_BLOCK_SCALE = false, bool PRESHUFFLED_PTPC = false,
+          bool ROW_MAJOR_PTPC = false>
 __global__ void __launch_bounds__(WvPrGrp* THRDS)
     wvSplitKQ_hf_(const int K, const int Kap, const int Kbp, const int M,
                   const int Bx, const int By, const fp8_t* B,
@@ -2143,8 +2444,9 @@ __global__ void __launch_bounds__(WvPrGrp* THRDS)
 
   uint32_t m = (blockIdx.x * _WvPrGrp + (threadIdx.y % _WvPrGrp)) * YTILE;
 
-  float sA = BLOCK_SCALE ? 1.0f : *s_A;
-  float sB = BLOCK_SCALE ? 1.0f : *s_B;
+  constexpr bool PER_TOKEN_PER_CHANNEL = PRESHUFFLED_PTPC || ROW_MAJOR_PTPC;
+  float sA = (BLOCK_SCALE || PER_TOKEN_PER_CHANNEL) ? 1.0f : *s_A;
+  float sB = (BLOCK_SCALE || PER_TOKEN_PER_CHANNEL) ? 1.0f : *s_B;
 
   while (m < M) {
   #ifdef __GFX12__
@@ -2163,9 +2465,27 @@ __global__ void __launch_bounds__(WvPrGrp* THRDS)
       for (uint32_t k2 = 0; k2 < UNRL; k2++) {
         uint32_t k = k1 + k2 * THRDS * A_CHUNK;
         uint32_t k_ = k + threadIdx.x * A_CHUNK;
-        const fp8_t* B_ = &B[min__(k_, K - A_CHUNK)];
+        const uint32_t logical_k = min__(k_, K - A_CHUNK);
+        const fp8_t* B_ = &B[logical_k];
         for (int y = 0; y < YTILE; ++y) {
-          bigB[y][k2].h8 = (loadnt((scalar8*)(&B_[min__(y + m, M - 1) * Kbp])));
+          const uint32_t logical_m = min__(y + m, M - 1);
+          const fp8_t* row;
+          if constexpr (PRESHUFFLED_PTPC) {
+            const uint64_t shuffled_offset =
+                static_cast<uint64_t>(logical_m / 16) * K * 16 +
+                static_cast<uint64_t>(logical_k / 32) * 512 +
+                static_cast<uint64_t>((logical_k % 32) / 16) * 256 +
+                static_cast<uint64_t>(logical_m % 16) * 16;
+            row = &B[shuffled_offset];
+          } else {
+            row = &B_[logical_m * Kbp];
+          }
+          if constexpr (A_CHUNK == 32) {
+            bigB[y][k2].l2[0] = loadnt((const intx4*)row);
+            bigB[y][k2].l2[1] = loadnt((const intx4*)(row + 16));
+          } else {
+            bigB[y][k2].h8 = loadnt((const scalar8*)row);
+          }
         }
       }
 
@@ -2189,15 +2509,71 @@ __global__ void __launch_bounds__(WvPrGrp* THRDS)
         const uint32_t scale_k =
             (k1 + k2 * THRDS * A_CHUNK + threadIdx.x * A_CHUNK) / 128;
         const bool valid_scale = scale_k < (K / 128);
-        for (uint32_t n = 0; n < N; n++) {
+        if constexpr (BLOCK_SCALE && DEDUP_BLOCK_SCALE) {
+  #ifdef __GFX12__
+          const int lane = threadIdx.x & 31;
+          const int scale_leader = lane & ~7;
+          const bool leader = (lane & 7) == 0;
+          const int k_blocks = K / 128;
+          float weight_scales[YTILE] = {};
+          if (valid_scale && leader) {
+            weight_scales[0] = s_B[(m / 128) * k_blocks + scale_k];
+          }
+          weight_scales[0] = __shfl(weight_scales[0], scale_leader);
+          if constexpr (YTILE == 2) {
+            weight_scales[1] = weight_scales[0];
+          } else {
+    #pragma unroll
+            for (int y = 1; y < YTILE; ++y) {
+              if (valid_scale && leader) {
+                weight_scales[y] =
+                    s_B[((m + y) / 128) * k_blocks + scale_k];
+              }
+              weight_scales[y] = __shfl(weight_scales[y], scale_leader);
+            }
+          }
+
+    #pragma unroll
+          for (uint32_t n = 0; n < N; n++) {
+            float activation_scale = 0.0f;
+            if (valid_scale && leader) {
+              activation_scale = s_A[n * k_blocks + scale_k];
+            }
+            activation_scale = __shfl(activation_scale, scale_leader);
+            float scale_products[YTILE];
+            if constexpr (YTILE == 2) {
+              scale_products[0] = activation_scale * weight_scales[0];
+              scale_products[1] = scale_products[0];
+            } else {
+    #pragma unroll
+              for (int y = 0; y < YTILE; ++y) {
+                scale_products[y] = activation_scale * weight_scales[y];
+              }
+            }
+    #pragma unroll
+            for (int y = 0; y < YTILE; ++y) {
+              if (valid_scale) {
+      #pragma unroll
+                for (int i = 0; i < A_CHUNK / 4; i++) {
+                  const float dot = __builtin_amdgcn_dot4_f32_fp8_fp8(
+                      bigA[n][k2].i[i], bigB[y][k2].i[i], 0.0f);
+                  sum[n][y] += dot * scale_products[y];
+                }
+              }
+            }
+          }
+  #endif
+        } else {
+          for (uint32_t n = 0; n < N; n++) {
   #ifdef __GFX12__
           // gfx12: 4 x dot4 per A_CHUNK=16 bytes (4 FP8 per dot4)
           for (int y = 0; y < YTILE; ++y) {
             if constexpr (BLOCK_SCALE) {
               if (valid_scale) {
                 const int k_blocks = K / 128;
+                const uint32_t scale_m = YTILE == 2 ? m : m + y;
                 const float scale = s_A[n * k_blocks + scale_k] *
-                                    s_B[((m + y) / 128) * k_blocks + scale_k];
+                                    s_B[(scale_m / 128) * k_blocks + scale_k];
     #pragma unroll
                 for (int i = 0; i < A_CHUNK / 4; i++) {
                   const float dot = __builtin_amdgcn_dot4_f32_fp8_fp8(
@@ -2223,6 +2599,7 @@ __global__ void __launch_bounds__(WvPrGrp* THRDS)
             }
           }
   #endif
+          }
         }
       }
     }
@@ -2284,9 +2661,12 @@ __global__ void __launch_bounds__(WvPrGrp* THRDS)
           if (y + m >= M) break;  // To avoid mem access fault.
   #ifdef __GFX12__
           float result = sum[n][y] * sA * sB;
-  #else
+#else
           float result = sum[n][y][0] * sA * sB;
-  #endif
+#endif
+          if constexpr (PER_TOKEN_PER_CHANNEL) {
+            result *= s_A[n] * s_B[m + y];
+          }
           if constexpr (std::is_same_v<scalar_t, half>) {
             result += __half2float(biases[n][y]);
           } else if constexpr (std::is_same_v<scalar_t, __hip_bfloat16>) {
@@ -2302,7 +2682,9 @@ __global__ void __launch_bounds__(WvPrGrp* THRDS)
 }
 #else   // !defined(__HIP__MI3XX__) && !defined(__GFX12__)
 template <typename scalar_t, typename fp8_t, int THRDS, int YTILE, int WvPrGrp,
-          int A_CHUNK, int UNRL, int N, bool BLOCK_SCALE = false>
+          int A_CHUNK, int UNRL, int N, bool BLOCK_SCALE = false,
+          bool DEDUP_BLOCK_SCALE = false, bool PRESHUFFLED_PTPC = false,
+          bool ROW_MAJOR_PTPC = false>
 __global__ void wvSplitKQ_hf_(const int K, const int Kap, const int Kbp,
                               const int M, const int Bx, const int By,
                               const fp8_t* B, const fp8_t* __restrict__ A,
@@ -2314,7 +2696,81 @@ __global__ void wvSplitKQ_hf_(const int K, const int Kap, const int Kbp,
 }
 #endif  // defined(__HIP__MI3XX__) || defined(__GFX12__)
 
-template <bool BLOCK_SCALE>
+// __GFX12__ exists only during the device pass.  Keep the declaration visible
+// to the HIP host pass as well so it can emit the launch stubs below.
+#if defined(VLLM_ROCM_GFX12X)
+// M=1 streamer for AITER's [N/16,K/32,2,16,16] physical weight layout.
+// A wave owns one 16-channel output block.  Its two 16-lane halves consume
+// the two consecutive K halves of every 16x32 physical tile, so every group
+// of 16 lanes issues one contiguous 256-byte weight transaction.  This avoids
+// the 256-byte lane-to-lane stride of the logical-row streamer while retaining
+// the checkpoint's single preshuffled weight allocation.
+template <typename scalar_t, typename fp8_t, int WAVES_PER_BLOCK>
+__global__ void __launch_bounds__(WAVES_PER_BLOCK * 32)
+    wvSplitKQ_preshuffled_ptpc_physical16_m1_(
+        const int K, const int M, const int Bx, const fp8_t* __restrict__ B,
+        const fp8_t* __restrict__ A, const scalar_t* __restrict__ BIAS,
+        scalar_t* __restrict__ C, const float* __restrict__ s_A,
+        const float* __restrict__ s_B) {
+  using intx4 = int __attribute__((__vector_size__(4 * sizeof(int))));
+  extern __shared__ __align__(16) unsigned char activation_smem_bytes[];
+  auto* activation_smem =
+      reinterpret_cast<fp8_t*>(activation_smem_bytes);
+
+  const int linear_thread = threadIdx.y * 32 + threadIdx.x;
+  const int block_threads = WAVES_PER_BLOCK * 32;
+  for (int k = linear_thread * 16; k < K; k += block_threads * 16) {
+    *reinterpret_cast<int4*>(&activation_smem[k]) =
+        *reinterpret_cast<const int4*>(&A[k]);
+  }
+  __syncthreads();
+
+  const int lane = threadIdx.x;
+  const int n_inner = lane & 15;
+  const int k_half = lane >> 4;
+  const int n_blocks = M / 16;
+  int n_block = blockIdx.x * WAVES_PER_BLOCK + threadIdx.y;
+  const int n_block_stride = gridDim.x * WAVES_PER_BLOCK;
+  const float activation_scale = s_A[0];
+
+  while (n_block < n_blocks) {
+    float sum = 0.0f;
+    const uint64_t n_block_base = static_cast<uint64_t>(n_block) * K * 16;
+    for (int k_block = 0; k_block < K / 32; ++k_block) {
+      const int logical_k = k_block * 32 + k_half * 16;
+      const uint64_t weight_offset =
+          n_block_base + static_cast<uint64_t>(k_block) * 512 +
+          static_cast<uint64_t>(k_half) * 256 + n_inner * 16;
+      const intx4 weight =
+          loadnt(reinterpret_cast<const intx4*>(&B[weight_offset]));
+      const intx4 activation =
+          *reinterpret_cast<const intx4*>(&activation_smem[logical_k]);
+      sum = __builtin_amdgcn_dot4_f32_fp8_fp8(activation[0], weight[0], sum);
+      sum = __builtin_amdgcn_dot4_f32_fp8_fp8(activation[1], weight[1], sum);
+      sum = __builtin_amdgcn_dot4_f32_fp8_fp8(activation[2], weight[2], sum);
+      sum = __builtin_amdgcn_dot4_f32_fp8_fp8(activation[3], weight[3], sum);
+    }
+
+    sum += __shfl_xor(sum, 16);
+    if (k_half == 0) {
+      const int output_channel = n_block * 16 + n_inner;
+      float result = sum * activation_scale * s_B[output_channel];
+      if (BIAS != nullptr) {
+        if constexpr (std::is_same_v<scalar_t, half>) {
+          result += __half2float(BIAS[output_channel % Bx]);
+        } else {
+          result += __bfloat162float(BIAS[output_channel % Bx]);
+        }
+      }
+      C[output_channel] = __float2s<scalar_t>(result);
+    }
+    n_block += n_block_stride;
+  }
+}
+#endif  // defined(VLLM_ROCM_GFX12X)
+
+template <bool BLOCK_SCALE, bool DEDUP_BLOCK_SCALE = false,
+          bool PRESHUFFLED_PTPC = false, bool ROW_MAJOR_PTPC = false>
 void wvSplitKQ_impl(const at::Tensor& in_b, const at::Tensor& in_a,
                     const std::optional<at::Tensor>& in_bias,
                     at::Tensor& out_c, const at::Tensor& scale_a,
@@ -2353,36 +2809,62 @@ void wvSplitKQ_impl(const at::Tensor& in_b, const at::Tensor& in_a,
                     scale_b.numel() == (M_in / 128) * (K_in / 128),
                 "invalid 128x128 block scale shapes");
   }
+  if constexpr (PRESHUFFLED_PTPC || ROW_MAJOR_PTPC) {
+    TORCH_CHECK(on_gfx12(),
+                "per-token/per-channel wvSplitKQ requires gfx12");
+    TORCH_CHECK(M_in % 16 == 0 && K_in % 32 == 0,
+                "per-token/per-channel wvSplitKQ requires M%16==0 and K%32==0");
+    TORCH_CHECK(N_in >= 1 && N_in <= 8,
+                "per-token/per-channel wvSplitKQ supports 1 through 8 tokens");
+    TORCH_CHECK(in_b.is_contiguous() && in_a.is_contiguous(),
+                "per-token/per-channel wvSplitKQ inputs must be contiguous");
+    TORCH_CHECK(scale_a.scalar_type() == torch::kFloat &&
+                    scale_b.scalar_type() == torch::kFloat &&
+                    scale_a.is_contiguous() && scale_b.is_contiguous(),
+                "per-token/per-channel wvSplitKQ scales must be contiguous float32");
+    TORCH_CHECK(scale_a.numel() == N_in && scale_b.numel() == M_in,
+                "per-token/per-channel wvSplitKQ requires per-token/per-channel scales");
+  }
 
   dim3 grid(CuCount);
   const at::cuda::OptionalCUDAGuard device_guard(device_of(in_a));
   const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
   const int max_lds_len = get_lds_size();
 
-#define WVSPLITKQ_IMPL(_THRDS, _WvPrGrp, _YTILEs, _YTILEm, _UNRLs, _UNRLm, _N) \
+#define WVSPLITKQ_IMPL(_THRDS, _WvPrGrp, _YTILEs, _YTILEm, _ACHUNK, _UNRLs,   \
+                       _UNRLm, _N)                                            \
   {                                                                            \
     dim3 block(_THRDS, _WvPrGrp);                                              \
     if ((Kap_in * N_in <= max_lds_len) && (M_in % _YTILEs == 0)) {             \
       int __wvPrGrp = min(_WvPrGrp, mindiv(M_in, CuCount * _YTILEs, 16));      \
-      wvSplitKQ_hf_sml_<fptype, fp8_t, _THRDS, _YTILEs, _WvPrGrp, 16, _UNRLs,  \
-                        _N, BLOCK_SCALE><<<grid, block, 0, stream>>>(          \
+      wvSplitKQ_hf_sml_<fptype, fp8_t, _THRDS, _YTILEs, _WvPrGrp, _ACHUNK,     \
+                        _UNRLs,                                                \
+                        _N, BLOCK_SCALE,                                      \
+                        DEDUP_BLOCK_SCALE, PRESHUFFLED_PTPC, ROW_MAJOR_PTPC> \
+          <<<grid, block, 0, stream>>>(                                      \
           K_in, Kap_in, Kbp_in, M_in, Bx_in, By_in, b_ptr, a_ptr, bias_ptr,    \
           c_ptr, s_a, s_b, __wvPrGrp, CuCount);                                \
     } else {                                                                   \
       int __wvPrGrp = min(_WvPrGrp, mindiv(M_in, CuCount * _YTILEm, 16));      \
-      wvSplitKQ_hf_<fptype, fp8_t, _THRDS, _YTILEm, _WvPrGrp, 16, _UNRLm, _N,  \
-                    BLOCK_SCALE>                                                \
+      wvSplitKQ_hf_<fptype, fp8_t, _THRDS, _YTILEm, _WvPrGrp, _ACHUNK, _UNRLm, \
+                    _N, BLOCK_SCALE, DEDUP_BLOCK_SCALE, PRESHUFFLED_PTPC,       \
+                    ROW_MAJOR_PTPC>                                             \
           <<<grid, block, 0, stream>>>(K_in, Kap_in, Kbp_in, M_in, Bx_in,      \
                                        By_in, b_ptr, a_ptr, bias_ptr, c_ptr,   \
                                        s_a, s_b, __wvPrGrp, CuCount);          \
     }                                                                          \
   }
 
-#define WVSPLITKQ(_WvPrGrp, _YTILEs, _YTILEm, _UNRLs, _UNRLm, _N)      \
-  if (on_gfx12())                                                      \
-    WVSPLITKQ_IMPL(32, _WvPrGrp, _YTILEs, _YTILEm, _UNRLs, _UNRLm, _N) \
-  else                                                                 \
-    WVSPLITKQ_IMPL(64, _WvPrGrp, _YTILEs, _YTILEm, _UNRLs, _UNRLm, _N)
+#define WVSPLITKQ_AC(_WvPrGrp, _YTILEs, _YTILEm, _ACHUNK, _UNRLs, _UNRLm, _N) \
+  if (on_gfx12())                                                             \
+    WVSPLITKQ_IMPL(32, _WvPrGrp, _YTILEs, _YTILEm, _ACHUNK, _UNRLs, _UNRLm,  \
+                    _N)                                                        \
+  else                                                                        \
+    WVSPLITKQ_IMPL(64, _WvPrGrp, _YTILEs, _YTILEm, _ACHUNK, _UNRLs, _UNRLm,  \
+                    _N)
+
+#define WVSPLITKQ(_WvPrGrp, _YTILEs, _YTILEm, _UNRLs, _UNRLm, _N) \
+  WVSPLITKQ_AC(_WvPrGrp, _YTILEs, _YTILEm, 16, _UNRLs, _UNRLm, _N)
 
   AT_DISPATCH_REDUCED_FLOATING_TYPES(out_c.scalar_type(), "wvSplitKQ", [&] {
     using fptype = typename scalar<scalar_t>::type;
@@ -2397,16 +2879,172 @@ void wvSplitKQ_impl(const at::Tensor& in_b, const at::Tensor& in_a,
                           : nullptr;
       switch (N_in) {
         case 1:
-          WVSPLITKQ(16, 2, 2, 2, 2, 1)
+          if constexpr (BLOCK_SCALE) {
+            switch (gfx12_block_fp8_skinny_config()) {
+              case Gfx12BlockFp8SkinnyConfig::P16_Y1_U2:
+                WVSPLITKQ(16, 1, 2, 2, 2, 1)
+                break;
+              case Gfx12BlockFp8SkinnyConfig::P16_Y4_U2:
+                WVSPLITKQ(16, 4, 2, 2, 2, 1)
+                break;
+              case Gfx12BlockFp8SkinnyConfig::P16_Y2_U1:
+                WVSPLITKQ(16, 2, 2, 1, 2, 1)
+                break;
+              case Gfx12BlockFp8SkinnyConfig::P16_Y2_U4:
+                WVSPLITKQ(16, 2, 2, 4, 2, 1)
+                break;
+              case Gfx12BlockFp8SkinnyConfig::P8_Y2_U2:
+                WVSPLITKQ(8, 2, 2, 2, 2, 1)
+                break;
+              case Gfx12BlockFp8SkinnyConfig::P8_Y4_U2:
+                WVSPLITKQ(8, 4, 2, 2, 2, 1)
+                break;
+              case Gfx12BlockFp8SkinnyConfig::P16_Y2_C32_U1:
+                WVSPLITKQ_AC(16, 2, 2, 32, 1, 1, 1)
+                break;
+              case Gfx12BlockFp8SkinnyConfig::P16_Y2_U2:
+                WVSPLITKQ(16, 2, 2, 2, 2, 1)
+                break;
+            }
+          } else if constexpr (PRESHUFFLED_PTPC || ROW_MAJOR_PTPC) {
+            Gfx12PreshuffledPtpcSkinnyConfig ptpc_config;
+            if constexpr (ROW_MAJOR_PTPC) {
+              ptpc_config = gfx12_row_major_ptpc_skinny_config();
+            } else {
+              ptpc_config = gfx12_preshuffled_ptpc_skinny_config();
+            }
+            if constexpr (PRESHUFFLED_PTPC) {
+              if (ptpc_config == Gfx12PreshuffledPtpcSkinnyConfig::AUTO) {
+                // Cold-weight sweeps use the same resident-workgroup counts
+                // as the production dispatcher.  Select by mathematical
+                // shape so any dense FP8 model with a matching projection
+                // benefits without a model-name allowlist.
+                if ((M_in == 8192 && K_in == 5376) ||
+                    (M_in == 21504 && K_in == 5376)) {
+                  ptpc_config =
+                      Gfx12PreshuffledPtpcSkinnyConfig::PHYSICAL16_W16;
+                } else if ((M_in == 5376 && K_in == 4096) ||
+                           (M_in == 5376 && K_in == 10752)) {
+                  ptpc_config = Gfx12PreshuffledPtpcSkinnyConfig::P8_Y8_U1;
+                } else {
+                  ptpc_config = Gfx12PreshuffledPtpcSkinnyConfig::P16_Y8_U1;
+                }
+              }
+            }
+            switch (ptpc_config) {
+              case Gfx12PreshuffledPtpcSkinnyConfig::AUTO:
+                // AUTO is resolved above for preshuffled weights and is not
+                // accepted by the independent row-major selector.
+                WVSPLITKQ(16, 8, 2, 1, 2, 1)
+                break;
+              case Gfx12PreshuffledPtpcSkinnyConfig::P16_Y2_U2:
+                WVSPLITKQ(16, 2, 2, 2, 2, 1)
+                break;
+              case Gfx12PreshuffledPtpcSkinnyConfig::P16_Y4_U2:
+                WVSPLITKQ(16, 4, 2, 2, 2, 1)
+                break;
+              case Gfx12PreshuffledPtpcSkinnyConfig::P16_Y4_U1:
+                WVSPLITKQ(16, 4, 2, 1, 2, 1)
+                break;
+              case Gfx12PreshuffledPtpcSkinnyConfig::P16_Y2_U4:
+                WVSPLITKQ(16, 2, 2, 4, 2, 1)
+                break;
+              case Gfx12PreshuffledPtpcSkinnyConfig::P8_Y4_U2:
+                WVSPLITKQ(8, 4, 2, 2, 2, 1)
+                break;
+              case Gfx12PreshuffledPtpcSkinnyConfig::P16_Y8_U1:
+                WVSPLITKQ(16, 8, 2, 1, 2, 1)
+                break;
+              case Gfx12PreshuffledPtpcSkinnyConfig::P8_Y8_U1:
+                WVSPLITKQ(8, 8, 2, 1, 2, 1)
+                break;
+              case Gfx12PreshuffledPtpcSkinnyConfig::P8_Y8_U2:
+                WVSPLITKQ(8, 8, 2, 2, 2, 1)
+                break;
+              case Gfx12PreshuffledPtpcSkinnyConfig::P4_Y8_U2:
+                WVSPLITKQ(4, 8, 2, 2, 2, 1)
+                break;
+              case Gfx12PreshuffledPtpcSkinnyConfig::PHYSICAL16_W8: {
+                if constexpr (PRESHUFFLED_PTPC) {
+                  dim3 physical_block(32, 8);
+                  wvSplitKQ_preshuffled_ptpc_physical16_m1_<fptype, fp8_t, 8>
+                      <<<grid, physical_block, K_in, stream>>>(
+                          K_in, M_in, Bx_in, b_ptr, a_ptr, bias_ptr, c_ptr,
+                          s_a, s_b);
+                } else {
+                  // The physical16 kernel reads the offline-preshuffled weight
+                  // layout.  Row-major channelwise checkpoints must retain the
+                  // ordinary address calculation even if an administrator
+                  // selects a physical16 tuning value globally.
+                  WVSPLITKQ(16, 2, 2, 2, 2, 1)
+                }
+                break;
+              }
+              case Gfx12PreshuffledPtpcSkinnyConfig::PHYSICAL16_W16: {
+                if constexpr (PRESHUFFLED_PTPC) {
+                  dim3 physical_block(32, 16);
+                  wvSplitKQ_preshuffled_ptpc_physical16_m1_<fptype, fp8_t, 16>
+                      <<<grid, physical_block, K_in, stream>>>(
+                          K_in, M_in, Bx_in, b_ptr, a_ptr, bias_ptr, c_ptr,
+                          s_a, s_b);
+                } else {
+                  WVSPLITKQ(16, 2, 2, 2, 2, 1)
+                }
+                break;
+              }
+            }
+          } else {
+            WVSPLITKQ(16, 2, 2, 2, 2, 1)
+          }
           break;
         case 2:
           WVSPLITKQ(16, 2, 2, 2, 2, 2)
           break;
         case 3:
-          WVSPLITKQ(16, 2, 2, 1, 1, 3)
+          if constexpr (BLOCK_SCALE) {
+            switch (gfx12_block_fp8_skinny_mtp_config()) {
+              case Gfx12BlockFp8SkinnyMtpConfig::P16_Y2_U2:
+                WVSPLITKQ(16, 2, 2, 2, 1, 3)
+                break;
+              case Gfx12BlockFp8SkinnyMtpConfig::P16_Y4_U1:
+                WVSPLITKQ(16, 4, 2, 1, 1, 3)
+                break;
+              case Gfx12BlockFp8SkinnyMtpConfig::P8_Y2_U1:
+                WVSPLITKQ(8, 2, 2, 1, 1, 3)
+                break;
+              case Gfx12BlockFp8SkinnyMtpConfig::P8_Y2_U2:
+                WVSPLITKQ(8, 2, 2, 2, 1, 3)
+                break;
+              case Gfx12BlockFp8SkinnyMtpConfig::PRODUCTION:
+                WVSPLITKQ(16, 2, 2, 1, 1, 3)
+                break;
+            }
+          } else {
+            WVSPLITKQ(16, 2, 2, 1, 1, 3)
+          }
           break;
         case 4:
-          WVSPLITKQ(16, 2, 2, 1, 1, 4)
+          if constexpr (BLOCK_SCALE) {
+            switch (gfx12_block_fp8_skinny_mtp_config()) {
+              case Gfx12BlockFp8SkinnyMtpConfig::P16_Y2_U2:
+                WVSPLITKQ(16, 2, 2, 2, 1, 4)
+                break;
+              case Gfx12BlockFp8SkinnyMtpConfig::P16_Y4_U1:
+                WVSPLITKQ(16, 4, 2, 1, 1, 4)
+                break;
+              case Gfx12BlockFp8SkinnyMtpConfig::P8_Y2_U1:
+                WVSPLITKQ(8, 2, 2, 1, 1, 4)
+                break;
+              case Gfx12BlockFp8SkinnyMtpConfig::P8_Y2_U2:
+                WVSPLITKQ(8, 2, 2, 2, 1, 4)
+                break;
+              case Gfx12BlockFp8SkinnyMtpConfig::PRODUCTION:
+                WVSPLITKQ(16, 2, 2, 1, 1, 4)
+                break;
+            }
+          } else {
+            WVSPLITKQ(16, 2, 2, 1, 1, 4)
+          }
           break;
         case 5:
           WVSPLITKQ(16, 2, 2, 1, 1, 5)
@@ -2433,13 +3071,279 @@ void wvSplitKQ(const at::Tensor& in_b, const at::Tensor& in_a,
                const std::optional<at::Tensor>& in_bias, at::Tensor& out_c,
                const at::Tensor& scale_a, const at::Tensor& scale_b,
                const int64_t CuCount) {
-  wvSplitKQ_impl<false>(in_b, in_a, in_bias, out_c, scale_a, scale_b,
-                        CuCount);
+  wvSplitKQ_impl<false, false>(in_b, in_a, in_bias, out_c, scale_a, scale_b,
+                               CuCount);
 }
 
 void wvSplitKQBlock(const at::Tensor& in_b, const at::Tensor& in_a,
                     const std::optional<at::Tensor>& in_bias,
                     at::Tensor& out_c, const at::Tensor& scale_a,
                     const at::Tensor& scale_b, const int64_t CuCount) {
-  wvSplitKQ_impl<true>(in_b, in_a, in_bias, out_c, scale_a, scale_b, CuCount);
+  if (on_gfx12() && gfx12_block_fp8_skinny_scale_dedup()) {
+    wvSplitKQ_impl<true, true>(in_b, in_a, in_bias, out_c, scale_a, scale_b,
+                               CuCount);
+  } else {
+    wvSplitKQ_impl<true, false>(in_b, in_a, in_bias, out_c, scale_a, scale_b,
+                                CuCount);
+  }
+}
+
+void wvSplitKQPreShuffledPTPC(
+    const at::Tensor& in_b, const at::Tensor& in_a,
+    const std::optional<at::Tensor>& in_bias, at::Tensor& out_c,
+    const at::Tensor& scale_a, const at::Tensor& scale_b,
+    const int64_t CuCount) {
+  wvSplitKQ_impl<false, false, true>(in_b, in_a, in_bias, out_c, scale_a,
+                                     scale_b, CuCount);
+}
+
+void wvSplitKQRowMajorPTPC(
+    const at::Tensor& in_b, const at::Tensor& in_a,
+    const std::optional<at::Tensor>& in_bias, at::Tensor& out_c,
+    const at::Tensor& scale_a, const at::Tensor& scale_b,
+    const int64_t CuCount) {
+  wvSplitKQ_impl<false, false, false, true>(
+      in_b, in_a, in_bias, out_c, scale_a, scale_b, CuCount);
+}
+
+// The following operator is intentionally separate from wvSplitKQBlock and
+// wvSplitK. It is an opt-in, exact-shape Qwen3.5/3.6-27B TP2 decode kernel;
+// keeping a distinct ABI guarantees that every existing skinny dispatch and
+// fallback remains unchanged.
+namespace gfx1201_gdn_dual_projection {
+
+constexpr int kK = 5120;
+constexpr int kQkvzN = 8192;
+constexpr int kBaN = 48;
+// These launch/tiling constants belong to the gfx12-only extension target.
+[[maybe_unused]] constexpr int kGrid = 32;
+[[maybe_unused]] constexpr int kWave = 32;
+[[maybe_unused]] constexpr int kWavesPerBlock = 16;
+[[maybe_unused]] constexpr int kQTile = 2;
+[[maybe_unused]] constexpr int kQUnroll = 2;
+[[maybe_unused]] constexpr int kQChunk = 16;
+[[maybe_unused]] constexpr int kBaUnroll = 4;
+[[maybe_unused]] constexpr int kBaChunk = 8;
+constexpr int kBlockK = 128;
+[[maybe_unused]] constexpr int kSharedBytes = 64 * 1024;
+
+using int4x = int __attribute__((__vector_size__(4 * sizeof(int))));
+using float4x = float __attribute__((__vector_size__(4 * sizeof(float))));
+
+template <typename T>
+__device__ __forceinline__ T load_nt(const T* ptr) {
+  return __builtin_nontemporal_load(ptr);
+}
+
+__device__ __forceinline__ float reduce_wave32(float value) {
+  asm("s_nop 0\n\tv_add_f32 %0, %2, %3 row_shr:8 bound_ctrl:0 "
+      : "=v"(value)
+      : "0"(value), "v"(value), "v"(value));
+  asm("s_nop 0\n\tv_add_f32 %0, %2, %3 row_shr:4 bound_ctrl:0 "
+      : "=v"(value)
+      : "0"(value), "v"(value), "v"(value));
+  asm("s_nop 0\n\tv_add_f32 %0, %2, %3 row_shr:2 bound_ctrl:0 "
+      : "=v"(value)
+      : "0"(value), "v"(value), "v"(value));
+  asm("s_nop 0\n\tv_add_f32 %0, %2, %3 row_shr:1 bound_ctrl:0 "
+      : "=v"(value)
+      : "0"(value), "v"(value), "v"(value));
+  return value + __shfl_xor(value, 16);
+}
+
+__device__ __forceinline__ float bf16_dot2(float lhs, float rhs) {
+  const auto lhs2 = *reinterpret_cast<const __hip_bfloat162*>(&lhs);
+  const auto rhs2 = *reinterpret_cast<const __hip_bfloat162*>(&rhs);
+  const float2 product = __bfloat1622float2(lhs2) *
+                         __bfloat1622float2(rhs2);
+  return product.x + product.y;
+}
+
+// __GFX12__ is a device-pass-only compiler macro.  HIP must also see the
+// kernel declaration during its host pass in order to emit a callable launch
+// stub, so use the target-level CMake definition here.
+#if defined(VLLM_ROCM_GFX12X)
+// Phase one has the identical reduction order as the production gfx1201
+// block-FP8 skinny kernel for M=1/N=8192/K=5120. Phase two reuses LDS and the
+// same reduction order as the production BF16 wvSplitK kernel for
+// M=1/N=48/K=5120. Only their launch boundary is removed.
+__global__ void __launch_bounds__(kWave * kWavesPerBlock)
+    kernel(const uint8_t* __restrict__ q_weight,
+           const uint8_t* __restrict__ q_activation,
+           const float* __restrict__ q_activation_scale,
+           const float* __restrict__ q_weight_scale,
+           const __hip_bfloat16* __restrict__ hidden,
+           const __hip_bfloat16* __restrict__ ba_weight,
+           __hip_bfloat16* __restrict__ q_output,
+           __hip_bfloat16* __restrict__ ba_output) {
+  __shared__ __align__(16) uint8_t shared[kSharedBytes];
+
+  const int lane = threadIdx.x;
+  const int wave = threadIdx.y;
+  const int linear_thread = wave * kWave + lane;
+
+  const int q_activation_offset = linear_thread * kQChunk;
+  if (q_activation_offset < kK) {
+    *reinterpret_cast<int4x*>(&shared[q_activation_offset]) =
+        *reinterpret_cast<const int4x*>(&q_activation[q_activation_offset]);
+  }
+  asm volatile("s_waitcnt vmcnt(0)");
+  __syncthreads();
+
+  int output_row = (blockIdx.x * kWavesPerBlock + wave) * kQTile;
+  while (output_row < kQkvzN) {
+    float sums[kQTile] = {};
+
+#pragma unroll
+    for (int k1 = 0; k1 < kK; k1 += kWave * kQChunk * kQUnroll) {
+      int4x activation[kQUnroll] = {};
+      int4x weights[kQTile][kQUnroll];
+
+#pragma unroll
+      for (int k2 = 0; k2 < kQUnroll; ++k2) {
+        const int k = k1 + k2 * kWave * kQChunk + lane * kQChunk;
+        activation[k2] = *reinterpret_cast<const int4x*>(&shared[k]);
+#pragma unroll
+        for (int y = 0; y < kQTile; ++y) {
+          weights[y][k2] = load_nt(reinterpret_cast<const int4x*>(
+              &q_weight[(output_row + y) * kK + k]));
+        }
+      }
+
+#pragma unroll
+      for (int k2 = 0; k2 < kQUnroll; ++k2) {
+        const int scale_k =
+            (k1 + k2 * kWave * kQChunk + lane * kQChunk) / kBlockK;
+        const float activation_scale = q_activation_scale[scale_k];
+#pragma unroll
+        for (int y = 0; y < kQTile; ++y) {
+          const float scale =
+              activation_scale *
+              q_weight_scale[(output_row + y) / kBlockK *
+                                 (kK / kBlockK) +
+                             scale_k];
+#pragma unroll
+          for (int packed = 0; packed < kQChunk / 4; ++packed) {
+            const int a =
+                reinterpret_cast<const int*>(&activation[k2])[packed];
+            const int b =
+                reinterpret_cast<const int*>(&weights[y][k2])[packed];
+            const float dot =
+                __builtin_amdgcn_dot4_f32_fp8_fp8(a, b, 0.0f);
+            sums[y] += dot * scale;
+          }
+        }
+      }
+    }
+
+#pragma unroll
+    for (int y = 0; y < kQTile; ++y) {
+      sums[y] = reduce_wave32(sums[y]);
+      if (lane == kWave - 1) {
+        q_output[output_row + y] = __float2bfloat16(sums[y]);
+      }
+    }
+    output_row += kGrid * kWavesPerBlock * kQTile;
+  }
+
+  __syncthreads();
+  auto* shared_bf16 = reinterpret_cast<__hip_bfloat16*>(shared);
+  for (int k = linear_thread * kBaChunk; k < kK;
+       k += kWave * kWavesPerBlock * kBaChunk) {
+    *reinterpret_cast<int4x*>(&shared_bf16[k]) =
+        *reinterpret_cast<const int4x*>(&hidden[k]);
+  }
+  __syncthreads();
+
+  // wvSplitK uses four active waves for this exact N=48/grid=32 shape.
+  if (wave >= 4) return;
+  const int ba_row = blockIdx.x * 4 + wave;
+  if (ba_row >= kBaN) return;
+
+  float ba_sum = 0.0f;
+#pragma unroll
+  for (int k1 = 0; k1 < kK; k1 += kWave * kBaChunk * kBaUnroll) {
+#pragma unroll
+    for (int k2 = 0; k2 < kBaUnroll; ++k2) {
+      const int k = k1 + k2 * kWave * kBaChunk + lane * kBaChunk;
+      const float4x activation =
+          *reinterpret_cast<const float4x*>(&shared_bf16[k]);
+      const float4x weight = load_nt(reinterpret_cast<const float4x*>(
+          &ba_weight[ba_row * kK + k]));
+#pragma unroll
+      for (int packed = 0; packed < kBaChunk / 2; ++packed) {
+        ba_sum += bf16_dot2(activation[packed], weight[packed]);
+      }
+    }
+  }
+  ba_sum = reduce_wave32(ba_sum);
+  if (lane == kWave - 1) {
+    ba_output[ba_row] = __float2bfloat16(ba_sum);
+  }
+}
+#endif
+
+void check_tensor(const at::Tensor& tensor, at::ScalarType dtype,
+                  at::IntArrayRef shape, const char* name) {
+  TORCH_CHECK(tensor.is_cuda(), name, " must be on a ROCm device");
+  TORCH_CHECK(tensor.scalar_type() == dtype, name, " has the wrong dtype");
+  TORCH_CHECK(tensor.is_contiguous(), name, " must be contiguous");
+  TORCH_CHECK(tensor.sizes() == shape, name, " has the wrong shape");
+}
+
+}  // namespace gfx1201_gdn_dual_projection
+
+void gfx1201GdnDualProjection(
+    const at::Tensor& q_weight, const at::Tensor& q_activation,
+    const at::Tensor& q_activation_scale, const at::Tensor& q_weight_scale,
+    const at::Tensor& hidden, const at::Tensor& ba_weight,
+    at::Tensor& q_output, at::Tensor& ba_output) {
+  namespace dual = gfx1201_gdn_dual_projection;
+  const at::cuda::OptionalCUDAGuard device_guard(device_of(q_weight));
+  const auto* properties = at::cuda::getCurrentDeviceProperties();
+  TORCH_CHECK(std::string(properties->gcnArchName).find("gfx1201") == 0,
+              "gfx1201_gdn_dual_projection requires gfx1201");
+
+  dual::check_tensor(q_weight, at::ScalarType::Float8_e4m3fn,
+                     {dual::kQkvzN, dual::kK}, "q_weight");
+  dual::check_tensor(q_activation, at::ScalarType::Float8_e4m3fn,
+                     {1, dual::kK}, "q_activation");
+  dual::check_tensor(q_activation_scale, at::kFloat,
+                     {1, dual::kK / dual::kBlockK}, "q_activation_scale");
+  dual::check_tensor(q_weight_scale, at::kFloat,
+                     {dual::kQkvzN / dual::kBlockK,
+                      dual::kK / dual::kBlockK},
+                     "q_weight_scale");
+  dual::check_tensor(hidden, at::kBFloat16, {1, dual::kK}, "hidden");
+  dual::check_tensor(ba_weight, at::kBFloat16,
+                     {dual::kBaN, dual::kK}, "ba_weight");
+  dual::check_tensor(q_output, at::kBFloat16,
+                     {1, dual::kQkvzN}, "q_output");
+  dual::check_tensor(ba_output, at::kBFloat16,
+                     {1, dual::kBaN}, "ba_output");
+
+  const auto device = q_weight.device();
+  TORCH_CHECK(q_activation.device() == device &&
+                  q_activation_scale.device() == device &&
+                  q_weight_scale.device() == device && hidden.device() == device &&
+                  ba_weight.device() == device && q_output.device() == device &&
+                  ba_output.device() == device,
+              "gfx1201_gdn_dual_projection tensors must share one device");
+
+#if defined(VLLM_ROCM_GFX12X)
+  const auto stream = at::cuda::getCurrentCUDAStream();
+  dual::kernel<<<dim3(dual::kGrid),
+                 dim3(dual::kWave, dual::kWavesPerBlock), 0, stream>>>(
+      reinterpret_cast<const uint8_t*>(q_weight.data_ptr()),
+      reinterpret_cast<const uint8_t*>(q_activation.data_ptr()),
+      q_activation_scale.data_ptr<float>(), q_weight_scale.data_ptr<float>(),
+      reinterpret_cast<const __hip_bfloat16*>(hidden.data_ptr()),
+      reinterpret_cast<const __hip_bfloat16*>(ba_weight.data_ptr()),
+      reinterpret_cast<__hip_bfloat16*>(q_output.data_ptr()),
+      reinterpret_cast<__hip_bfloat16*>(ba_output.data_ptr()));
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+#else
+  TORCH_CHECK(false,
+              "gfx1201_gdn_dual_projection was not compiled for gfx12");
+#endif
 }

@@ -5,6 +5,7 @@
 import torch
 
 from vllm import _custom_ops as ops
+from vllm import envs
 from vllm.model_executor.layers.quantization.compressed_tensors.triton_scaled_mm import (  # noqa: E501
     triton_scaled_mm,
 )
@@ -162,6 +163,39 @@ class TritonFp8BlockScaledMMKernel(Fp8BlockScaledMMLinearKernel):
         if not (current_platform.is_cuda_alike() or current_platform.is_xpu()):
             return False, "only CUDA-alike and XPU devices are supported."
         return True, None
+
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        super().process_weights_after_loading(layer)
+        if (
+            not current_platform.is_rocm()
+            or not envs.VLLM_ROCM_GFX1201_BLOCK_FP8_FP32_SCALE
+        ):
+            return
+
+        params = self._get_layer_params(layer)
+        weight_scale = (
+            params.weight_scale
+            if params.weight_scale_inv is None
+            else params.weight_scale_inv
+        )
+        if weight_scale.dtype != torch.bfloat16 or not weight_scale.is_cuda:
+            return
+        props = torch.cuda.get_device_properties(weight_scale.device)
+        if "gfx1201" not in getattr(props, "gcnArchName", ""):
+            return
+
+        scale_attr_name = (
+            params.WEIGHT_SCALE
+            if params.weight_scale_inv is None
+            else params.WEIGHT_SCALE_INV
+        )
+        # Every BF16 value is exactly representable in FP32, so this changes
+        # neither the block quantization metadata nor dequantized values.
+        replace_parameter(
+            layer,
+            scale_attr_name,
+            weight_scale.float().contiguous(),
+        )
 
     def apply_block_scaled_mm(
         self,

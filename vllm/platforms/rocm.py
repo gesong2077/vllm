@@ -213,6 +213,7 @@ _ON_GFX11 = "gfx11" in _GCN_ARCH
 _ON_GFX1100 = "gfx1100" in _GCN_ARCH
 _ON_GFX1151 = "gfx1151" in _GCN_ARCH
 _ON_GFX12X = any(arch in _GCN_ARCH for arch in ["gfx12"])
+_ON_GFX1201 = "gfx1201" in _GCN_ARCH
 _ON_MI3XX = any(arch in _GCN_ARCH for arch in ["gfx942", "gfx950"])
 _ON_GFX9 = any(arch in _GCN_ARCH for arch in ["gfx90a", "gfx942", "gfx950"])
 _ON_GFX90A = "gfx90a" in _GCN_ARCH
@@ -309,6 +310,10 @@ def on_gfx1151() -> bool:
 
 def on_gfx12x() -> bool:
     return _ON_GFX12X
+
+
+def on_gfx1201() -> bool:
+    return _ON_GFX1201
 
 
 def on_mi3xx() -> bool:
@@ -900,9 +905,17 @@ class RocmPlatform(Platform):
     @classmethod
     def use_custom_allreduce(cls) -> bool:
         # CustomAllreduce's graph direct peer-read path is not cache coherent
-        # on gfx12 and can silently corrupt model output. Keep RDNA devices on
-        # RCCL/PyNCCL until a gfx12-specific implementation is available.
-        return any(gfx in _GCN_ARCH for gfx in ["gfx94", "gfx95"])
+        # on gfx12 and can silently corrupt model output. The only gfx12
+        # exception is an explicit opt-in to the separately gated gfx1201
+        # AITER TP2 graph path; CudaCommunicator still refuses to construct the
+        # generic gfx12 CustomAllreduce implementation in that mode.
+        instinct_supported = any(gfx in _GCN_ARCH for gfx in ["gfx94", "gfx95"])
+        gfx1201_aiter_graph_ar = (
+            on_gfx1201()
+            and envs.VLLM_ROCM_USE_AITER
+            and envs.VLLM_ROCM_GFX1201_AITER_PLAIN_AR
+        )
+        return instinct_supported or gfx1201_aiter_graph_ar
 
     @classmethod
     def opaque_attention_op(cls) -> bool:

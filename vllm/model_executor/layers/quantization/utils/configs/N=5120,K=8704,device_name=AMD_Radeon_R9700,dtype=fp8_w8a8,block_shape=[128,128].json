@@ -15,23 +15,36 @@
         "num_warps": 4,
         "num_stages": 1
     },
-    "512": {
-        "BLOCK_SIZE_M": 64,
-        "BLOCK_SIZE_N": 128,
-        "BLOCK_SIZE_K": 128,
-        "GROUP_SIZE_M": 32,
-        "num_warps": 4,
-        "num_stages": 1,
-        "matrix_instr_nonkdim": 16,
-        "waves_per_eu": 2
-    },
-    "2048": {
+    "448": {
         "BLOCK_SIZE_M": 64,
         "BLOCK_SIZE_N": 128,
         "BLOCK_SIZE_K": 128,
         "GROUP_SIZE_M": 8,
         "num_warps": 4,
-        "num_stages": 1
+        "num_stages": 1,
+        "matrix_instr_nonkdim": 16,
+        "waves_per_eu": 2,
+        "num_ctas": 1
+    },
+  "512": {
+    "BLOCK_SIZE_M": 128,
+    "BLOCK_SIZE_N": 128,
+    "BLOCK_SIZE_K": 128,
+    "GROUP_SIZE_M": 8,
+    "num_warps": 8,
+    "num_stages": 1,
+    "matrix_instr_nonkdim": 16,
+    "waves_per_eu": 0,
+    "kpack": 2,
+    "num_ctas": 1
+    },
+  "2048": {
+        "BLOCK_SIZE_M": 64,
+        "BLOCK_SIZE_N": 128,
+        "BLOCK_SIZE_K": 128,
+    "GROUP_SIZE_M": 8,
+    "num_warps": 4,
+    "num_stages": 1
     },
     "4096": {
         "BLOCK_SIZE_M": 64,
@@ -40,6 +53,29 @@
         "GROUP_SIZE_M": 8,
         "num_warps": 4,
         "num_stages": 1
+    },
+    "4160": {
+        "BLOCK_SIZE_M": 64,
+        "BLOCK_SIZE_N": 128,
+        "BLOCK_SIZE_K": 128,
+        "GROUP_SIZE_M": 8,
+        "num_warps": 4,
+        "num_stages": 1,
+        "matrix_instr_nonkdim": 16,
+        "waves_per_eu": 2,
+        "num_ctas": 1
+    },
+  "4608": {
+        "BLOCK_SIZE_M": 64,
+        "BLOCK_SIZE_N": 128,
+        "BLOCK_SIZE_K": 128,
+        "GROUP_SIZE_M": 8,
+    "num_warps": 4,
+    "num_stages": 1,
+    "matrix_instr_nonkdim": 16,
+    "waves_per_eu": 2,
+    "kpack": 1,
+    "num_ctas": 1
     },
     "8192": {
         "BLOCK_SIZE_M": 64,

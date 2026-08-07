@@ -53,6 +53,33 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, rocm_ops) {
       "Tensor! out_c, Tensor scale_a, Tensor scale_b, int CuCount) -> ()");
   rocm_ops.impl("wvSplitKQBlock", torch::kCUDA, &wvSplitKQBlock);
 
+  // gfx12 small-M per-token/per-channel FP8 GEMM consuming AITER's one-time
+  // 16x16 preshuffled weight layout.  This keeps decode and prefill on one
+  // physical weight without a multi-gigabyte duplicate checkpoint copy.
+  rocm_ops.def(
+      "wvSplitKQPreShuffledPTPC(Tensor in_a, Tensor in_b, Tensor? in_bias, "
+      "Tensor! out_c, Tensor scale_a, Tensor scale_b, int CuCount) -> ()");
+  rocm_ops.impl("wvSplitKQPreShuffledPTPC", torch::kCUDA,
+                &wvSplitKQPreShuffledPTPC);
+
+  // gfx12 small-M per-token/per-channel FP8 GEMM for the ordinary row-major
+  // [N,K] weight layout.  This complements the preshuffled operator so mixed
+  // FP8 checkpoints do not have to duplicate or rewrite channel-wise weights.
+  rocm_ops.def(
+      "wvSplitKQRowMajorPTPC(Tensor in_a, Tensor in_b, Tensor? in_bias, "
+      "Tensor! out_c, Tensor scale_a, Tensor scale_b, int CuCount) -> ()");
+  rocm_ops.impl("wvSplitKQRowMajorPTPC", torch::kCUDA,
+                &wvSplitKQRowMajorPTPC);
+
+  // Exact gfx1201 Qwen3.5/3.6-27B TP2 M=1 GDN input projections. This is a
+  // separate opt-in ABI; the generic skinny GEMM operators are unchanged.
+  rocm_ops.def(
+      "gfx1201_gdn_dual_projection(Tensor q_weight, Tensor q_activation, "
+      "Tensor q_activation_scale, Tensor q_weight_scale, Tensor hidden, "
+      "Tensor ba_weight, Tensor! q_output, Tensor! ba_output) -> ()");
+  rocm_ops.impl("gfx1201_gdn_dual_projection", torch::kCUDA,
+                &gfx1201GdnDualProjection);
+
 #ifdef VLLM_ROCM_GFX1100
   // W4A16 GPTQ kernels for AMD RDNA3 (gfx1100).
   rocm_ops.def(

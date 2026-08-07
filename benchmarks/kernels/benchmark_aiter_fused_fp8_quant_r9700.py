@@ -96,9 +96,18 @@ def error_summary(
 def bench_rms(m: int, dtype: torch.dtype, warmup: int, repeat: int) -> None:
     x = torch.randn((m, HIDDEN), device="cuda", dtype=dtype)
     weight = 0.5 + torch.rand((HIDDEN,), device="cuda", dtype=dtype)
+    residual = torch.randn_like(x)
+
+    def native_rms():
+        # Keep this benchmark independent of AITER's large CK RMSNorm JIT
+        # module.  The candidate below is a Triton kernel, while the live
+        # gfx1201 baseline uses vLLM's already-built native RMSNorm path.
+        out = torch.empty_like(x)
+        vllm_ops.rms_norm(out, x, weight, EPS)
+        return out
 
     def baseline():
-        return quant_1x128(aiter.rms_norm(x, weight, EPS))
+        return quant_1x128(native_rms())
 
     def fused():
         (q, s), _, _, _ = fused_rms_fp8_group_quant(
@@ -119,7 +128,28 @@ def bench_rms(m: int, dtype: torch.dtype, warmup: int, repeat: int) -> None:
             [1, GROUP_SIZE],
         )
 
-    reference = aiter.rms_norm(x, weight, EPS)
+    def vllm_fused_residual():
+        return vllm_ops.rms_norm_per_block_quant(
+            x,
+            weight,
+            EPS,
+            FP8_DTYPE,
+            [1, GROUP_SIZE],
+            residual=residual,
+        )
+
+    def fused_residual():
+        (q, s), _, _, residual_out = fused_rms_fp8_group_quant(
+            x,
+            weight,
+            EPS,
+            group_size=GROUP_SIZE,
+            dtype_quant=FP8_DTYPE,
+            res1=residual,
+        )
+        return q, s, residual_out
+
+    reference = native_rms()
     q, s = fused()
     base_us = time_us(baseline, warmup, repeat)
     vllm_us = time_us(vllm_fused, warmup, repeat)
@@ -129,6 +159,19 @@ def bench_rms(m: int, dtype: torch.dtype, warmup: int, repeat: int) -> None:
         f"vllm={vllm_us:9.2f}us aiter={fused_us:9.2f}us "
         f"vs-vllm={vllm_us / fused_us:6.3f}x "
         f"{error_summary(q, s, reference)}"
+    )
+
+    # Qwen's two pre-projection norms are fused-add variants.  Keep this
+    # separate from the no-residual line so the production opportunity is not
+    # inferred from a cheaper contract.
+    residual.copy_(torch.randn_like(residual))
+    vllm_res_us = time_us(vllm_fused_residual, warmup, repeat)
+    residual.copy_(torch.randn_like(residual))
+    aiter_res_us = time_us(fused_residual, warmup, repeat)
+    print(
+        f"rms128+res  M={m:5d} N={HIDDEN:5d} vllm={vllm_res_us:9.2f}us "
+        f"aiter={aiter_res_us:9.2f}us "
+        f"vs-vllm={vllm_res_us / aiter_res_us:6.3f}x"
     )
 
 

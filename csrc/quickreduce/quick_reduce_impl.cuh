@@ -715,7 +715,8 @@ struct AllReduceTwoshot {
       int const rank,                      // rank index
       uint8_t** __restrict__ buffer_list,  // communication buffers
       uint32_t const data_offset,          // offset to start of the data buffer
-      uint32_t flag_color, int64_t data_size_per_phase) {
+      uint32_t flag_color, bool graph_mode,
+      int64_t data_size_per_phase) {
     // Topology
     int thread = threadIdx.x + threadIdx.y * kWavefront;
     uint8_t* rank_buffer = buffer_list[rank];
@@ -760,8 +761,12 @@ struct AllReduceTwoshot {
         data_offset + block_id * Codec::kTransmittedTileSize;
     uint32_t comm_data1_offset = data_size_per_phase + comm_data0_offset;
 
-    uint32_t comm_flags0_offset = block_id * (kWorldSize * sizeof(uint32_t));
-    uint32_t comm_flags1_offset = (data_offset / 2) + comm_flags0_offset;
+    constexpr uint32_t kFlagsBankSize =
+        kWorldSize * kMaxNumBlocks * sizeof(uint32_t);
+    const uint32_t flags_pair_offset = graph_mode ? 2 * kFlagsBankSize : 0;
+    uint32_t comm_flags0_offset =
+        flags_pair_offset + block_id * (kWorldSize * sizeof(uint32_t));
+    uint32_t comm_flags1_offset = kFlagsBankSize + comm_flags0_offset;
 
     for (int r = 0; r < kWorldSize; r++) {
       int32x4_t* send_buffer =

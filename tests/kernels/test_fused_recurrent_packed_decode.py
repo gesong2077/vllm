@@ -96,3 +96,65 @@ def test_fused_recurrent_packed_decode_matches_reference(
     rtol = 1e-2 if dtype != torch.float32 else 1e-4
     torch.testing.assert_close(out_packed, out_ref, rtol=rtol, atol=atol)
     torch.testing.assert_close(state_packed, state_ref, rtol=rtol, atol=atol)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Need CUDA device")
+@pytest.mark.parametrize(
+    "physical_tokens,active_tokens",
+    [(1, 1), (4, 1), (4, 4), (8, 1), (8, 8), (16, 1), (16, 16)],
+)
+def test_packed_decode_fully_defines_padded_output(
+    physical_tokens: int, active_tokens: int
+) -> None:
+    """CUDA-graph padding slots are explicitly written to exact zero."""
+    torch.manual_seed(17 + physical_tokens + active_tokens)
+    device = torch.device("cuda")
+    dtype = torch.bfloat16
+    H, HV, K, V = 8, 24, 128, 128
+    qkv_dim = 2 * H * K + HV * V
+
+    mixed_qkv = torch.randn(
+        physical_tokens, qkv_dim, device=device, dtype=dtype
+    )
+    a = torch.randn(physical_tokens, HV, device=device, dtype=dtype)
+    b = torch.randn_like(a)
+    A_log = torch.randn(HV, device=device, dtype=torch.float32)
+    dt_bias = torch.randn(HV, device=device, dtype=torch.float32)
+    state = torch.randn(
+        physical_tokens + 1,
+        HV,
+        V,
+        K,
+        device=device,
+        dtype=torch.float32,
+    )
+    null_state_before = state[0].clone()
+    state_indices = torch.zeros(physical_tokens, device=device, dtype=torch.int32)
+    state_indices[:active_tokens] = torch.arange(
+        1, active_tokens + 1, device=device, dtype=torch.int32
+    )
+    out = torch.full(
+        (physical_tokens, 1, HV, V),
+        float("nan"),
+        device=device,
+        dtype=dtype,
+    )
+
+    fused_recurrent_gated_delta_rule_packed_decode(
+        mixed_qkv=mixed_qkv,
+        a=a,
+        b=b,
+        A_log=A_log,
+        dt_bias=dt_bias,
+        scale=K**-0.5,
+        initial_state=state,
+        out=out,
+        ssm_state_indices=state_indices,
+        use_qk_l2norm_in_kernel=True,
+    )
+    torch.cuda.synchronize()
+
+    assert torch.isfinite(out[:active_tokens]).all()
+    if active_tokens < physical_tokens:
+        assert torch.count_nonzero(out[active_tokens:]).item() == 0
+    assert torch.equal(state[0], null_state_before)
