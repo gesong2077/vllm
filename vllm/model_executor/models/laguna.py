@@ -26,6 +26,7 @@ from vllm.model_executor.layers.linear import (
     QKVParallelLinear,
     ReplicatedLinear,
     RowParallelLinear,
+    UnquantizedLinearMethod,
 )
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization import QuantizationConfig
@@ -103,9 +104,33 @@ class LagunaMLP(nn.Module):
             )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        gate, _ = self.gate_proj(x)
-        up, _ = self.up_proj(x)
-        x, _ = self.down_proj(F.silu(gate) * up)
+        # Laguna-S's shared experts have an exact TP4 decode shape of
+        # [1,3072] @ [256,3072].  On gfx1201 fuse both BF16 projections and
+        # SiLU/multiply into one kernel.  Keep every other architecture,
+        # quantized linear, batch size, and shape on the generic path.
+        from vllm.platforms.rocm import on_gfx1201
+
+        use_gfx1201_fused_shared_expert = (
+            on_gfx1201()
+            and x.dtype == torch.bfloat16
+            and x.numel() == 3072
+            and x.shape[-1] == 3072
+            and self.gate_proj.weight.shape == (256, 3072)
+            and self.up_proj.weight.shape == (256, 3072)
+            and isinstance(self.gate_proj.quant_method, UnquantizedLinearMethod)
+            and isinstance(self.up_proj.quant_method, UnquantizedLinearMethod)
+        )
+        if use_gfx1201_fused_shared_expert:
+            gated = torch.ops.vllm.rocm_gfx1201_bf16_silu_mul_gemv(
+                x.reshape(1, 3072),
+                self.gate_proj.weight,
+                self.up_proj.weight,
+            ).reshape(*x.shape[:-1], 256)
+        else:
+            gate, _ = self.gate_proj(x)
+            up, _ = self.up_proj(x)
+            gated = F.silu(gate) * up
+        x, _ = self.down_proj(gated)
         return x
 
 
@@ -423,7 +448,31 @@ class LagunaAttention(nn.Module):
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
     ) -> torch.Tensor:
-        qkv, _ = self.qkv_proj(hidden_states)
+        # Laguna-S TP4 decode has a 2048-row BF16 QKV projection and a tiny
+        # 12-row per-head gate projection over the same normalized input.
+        # Fuse them on gfx1201 so the gate does not consume a separate graph
+        # node and both projections share one LDS copy of hidden_states.
+        from vllm.platforms.rocm import on_gfx1201
+
+        use_gfx1201_fused_qkv_gate = (
+            on_gfx1201()
+            and self.gating
+            and self.g_proj is not None
+            and hidden_states.dtype == torch.bfloat16
+            and hidden_states.numel() == 3072
+            and hidden_states.shape[-1] == 3072
+            and self.qkv_proj.weight.shape == (2048, 3072)
+            and self.g_proj.weight.shape == (12, 3072)
+            and isinstance(self.qkv_proj.quant_method, UnquantizedLinearMethod)
+            and isinstance(self.g_proj.quant_method, UnquantizedLinearMethod)
+        )
+        if use_gfx1201_fused_qkv_gate:
+            qkv, gate = torch.ops.vllm.rocm_gfx1201_laguna_qkv_gate_gemv(
+                hidden_states, self.qkv_proj.weight, self.g_proj.weight
+            )
+        else:
+            qkv, _ = self.qkv_proj(hidden_states)
+            gate = None
         q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
 
         q_by_head = q.view(*q.shape[:-1], q.shape[-1] // self.head_dim, self.head_dim)
@@ -439,7 +488,8 @@ class LagunaAttention(nn.Module):
 
         # Apply gating if enabled (compute softplus in float32 for precision)
         if self.gating and self.g_proj is not None:
-            gate, _ = self.g_proj(hidden_states)
+            if gate is None:
+                gate, _ = self.g_proj(hidden_states)
             gate = F.softplus(gate.float()).type_as(attn_output)
             if self.gate_per_head:
                 # gate: [..., num_heads]; broadcast across head_dim

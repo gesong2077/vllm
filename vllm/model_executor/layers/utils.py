@@ -204,6 +204,50 @@ def rocm_unquantized_gemm_fake(
     return x.new_empty((*x.shape[:-1], weight.shape[0]))
 
 
+def rocm_gfx1201_bf16_silu_mul_gemv_impl(
+    x: torch.Tensor,
+    gate_weight: torch.Tensor,
+    up_weight: torch.Tensor,
+) -> torch.Tensor:
+    return ops.gfx1201_bf16_silu_mul_gemv(gate_weight, up_weight, x)
+
+
+def rocm_gfx1201_bf16_silu_mul_gemv_fake(
+    x: torch.Tensor,
+    gate_weight: torch.Tensor,
+    up_weight: torch.Tensor,
+) -> torch.Tensor:
+    return x.new_empty((*x.shape[:-1], gate_weight.shape[0]))
+
+
+def rocm_gfx1201_laguna_qkv_gate_gemv_impl(
+    x: torch.Tensor,
+    qkv_weight: torch.Tensor,
+    gate_weight: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    qkv_output = x.new_empty((*x.shape[:-1], qkv_weight.shape[0]))
+    gate_output = x.new_empty((*x.shape[:-1], gate_weight.shape[0]))
+    ops.gfx1201_laguna_qkv_gate_gemv(
+        qkv_weight,
+        gate_weight,
+        x.reshape(1, x.shape[-1]),
+        qkv_output.reshape(1, qkv_weight.shape[0]),
+        gate_output.reshape(1, gate_weight.shape[0]),
+    )
+    return qkv_output, gate_output
+
+
+def rocm_gfx1201_laguna_qkv_gate_gemv_fake(
+    x: torch.Tensor,
+    qkv_weight: torch.Tensor,
+    gate_weight: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    return (
+        x.new_empty((*x.shape[:-1], qkv_weight.shape[0])),
+        x.new_empty((*x.shape[:-1], gate_weight.shape[0])),
+    )
+
+
 def rocm_unquantized_gemm(
     layer: torch.nn.Module,
     x: torch.Tensor,
@@ -217,6 +261,18 @@ direct_register_custom_op(
     op_name="rocm_unquantized_gemm",
     op_func=rocm_unquantized_gemm_impl,
     fake_impl=rocm_unquantized_gemm_fake,
+)
+
+direct_register_custom_op(
+    op_name="rocm_gfx1201_bf16_silu_mul_gemv",
+    op_func=rocm_gfx1201_bf16_silu_mul_gemv_impl,
+    fake_impl=rocm_gfx1201_bf16_silu_mul_gemv_fake,
+)
+
+direct_register_custom_op(
+    op_name="rocm_gfx1201_laguna_qkv_gate_gemv",
+    op_func=rocm_gfx1201_laguna_qkv_gate_gemv_impl,
+    fake_impl=rocm_gfx1201_laguna_qkv_gate_gemv_fake,
 )
 
 

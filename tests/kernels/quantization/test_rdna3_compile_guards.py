@@ -1,23 +1,17 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Compile-guard tests for the ROCm RDNA3 W4A16 kernels (dense + MoE).
+"""Compile-guard tests for the ROCm RDNA W4A16 kernels (dense + MoE).
 
-Verifies that the gfx1100 RDNA3-specific compilation and dispatch guards are
-hermetic:
-  - On gfx1100: all RDNA3 ops exist, dispatch selects RDNA3 kernels.
-  - On CDNA (gfx942/gfx950) or other non-gfx1100: RDNA3 ops must NOT exist,
-    dispatch must fall through to Triton/Marlin or another arch-specific
-    kernel, and no RDNA3 code path is reachable.
+Dense RDNA3 operators remain gfx1100-only.  The routed MoE operator shares a
+HIP implementation across gfx1100 and gfx12xx and must remain absent on CDNA.
 
-The negative (non-gfx1100) tests verify at three layers:
-  1. Compile-level: on non-gfx1100 hardware, the RDNA3 ops are absent
-     from the compiled _rocm_C extension — real binary verification.
+The negative tests verify at three layers:
+  1. Compile-level: dense RDNA3 ops are absent outside gfx1100 and the shared
+     MoE op is absent outside the supported RDNA generations.
   2. Static source analysis: parses CMakeLists.txt and torch_bindings.cpp
-     to verify that all RDNA3 .cu files and op registrations are inside
-     gfx1100-only guards.
-  3. Runtime mock: patches on_gfx1100() to False and verifies that the
-     Python dispatch chain rejects the RDNA3 path.
+     to verify that each source and registration uses its matching guard.
+  3. Runtime mock: verifies the RDNA4 path remains explicitly opt-in.
 
 Run `pytest tests/kernels/quantization/test_rdna3_compile_guards.py`.
 """
@@ -35,7 +29,7 @@ from vllm.platforms import current_platform
 if not current_platform.is_rocm():
     pytest.skip("RDNA3 compile-guard tests are ROCm-only", allow_module_level=True)
 
-from vllm.platforms.rocm import on_gfx1100  # noqa: E402
+from vllm.platforms.rocm import on_gfx1100, on_gfx12x  # noqa: E402
 
 gfx1100_only = pytest.mark.skipif(
     not on_gfx1100(),
@@ -47,12 +41,24 @@ not_gfx1100 = pytest.mark.skipif(
     reason="This test verifies non-gfx1100 builds — skip on gfx1100",
 )
 
-RDNA3_OPS = ["gptq_gemm_rdna3", "gptq_gemm_rdna3_wmma", "moe_gptq_gemm_rdna3"]
+rdna_w4a16_only = pytest.mark.skipif(
+    not (on_gfx1100() or on_gfx12x()),
+    reason="Requires gfx1100 or gfx12xx hardware",
+)
+
+not_rdna_w4a16 = pytest.mark.skipif(
+    on_gfx1100() or on_gfx12x(),
+    reason="This test verifies non-RDNA W4A16 builds",
+)
+
+RDNA3_DENSE_OPS = ["gptq_gemm_rdna3", "gptq_gemm_rdna3_wmma"]
+RDNA_MOE_OPS = ["moe_gptq_gemm_rdna3"]
+RDNA_W4A16_OPS = RDNA3_DENSE_OPS + RDNA_MOE_OPS
 RDNA_DENSE_CU_FILES = [
     "q_gemm_rdna3.cu",
     "q_gemm_rdna3_wmma.cu",
 ]
-RDNA3_GFX1100_CU_FILES = [
+RDNA_MOE_CU_FILES = [
     "moe_q_gemm_rdna3.cu",
 ]
 
@@ -116,7 +122,7 @@ def _read_pkg_source_or_skip(*relparts: str) -> str:
 
 
 @gfx1100_only
-@pytest.mark.parametrize("op_name", RDNA3_OPS)
+@pytest.mark.parametrize("op_name", RDNA3_DENSE_OPS)
 def test_op_registered_on_gfx1100(op_name):
     """On gfx1100, all RDNA3 ops must be registered in _rocm_C."""
     assert hasattr(torch.ops, "_rocm_C"), "_rocm_C module not loaded"
@@ -128,8 +134,8 @@ def test_op_registered_on_gfx1100(op_name):
 
 
 @gfx1100_only
-def test_all_ops_present_or_all_absent():
-    """The 3 RDNA3 ops are behind the same #ifdef — all present or all absent.
+def test_dense_ops_present_or_all_absent():
+    """The two dense RDNA3 ops are behind the same architecture guard.
 
     Catches someone accidentally moving an op outside the guard.
     """
@@ -137,11 +143,21 @@ def test_all_ops_present_or_all_absent():
     if not has_rocm_c:
         pytest.skip("_rocm_C not loaded")
 
-    present = {op: hasattr(torch.ops._rocm_C, op) for op in RDNA3_OPS}
+    present = {op: hasattr(torch.ops._rocm_C, op) for op in RDNA3_DENSE_OPS}
     values = set(present.values())
     assert len(values) == 1, (
         f"Guard inconsistency — some RDNA3 ops registered, others not: "
         f"{present}. Check torch_bindings.cpp #ifdef VLLM_ROCM_GFX1100 block."
+    )
+
+
+@rdna_w4a16_only
+@pytest.mark.parametrize("op_name", RDNA_MOE_OPS)
+def test_moe_op_registered_on_supported_rdna(op_name):
+    """The routed W4A16 MoE op is available on RDNA3 and RDNA4."""
+    assert hasattr(torch.ops, "_rocm_C"), "_rocm_C module not loaded"
+    assert hasattr(torch.ops._rocm_C, op_name), (
+        f"_rocm_C.{op_name} not registered; check the shared RDNA guard"
     )
 
 
@@ -151,7 +167,7 @@ def test_all_ops_present_or_all_absent():
 
 
 @not_gfx1100
-@pytest.mark.parametrize("op_name", RDNA3_OPS)
+@pytest.mark.parametrize("op_name", RDNA3_DENSE_OPS)
 def test_op_absent_on_non_gfx1100(op_name):
     """On non-gfx1100 (CDNA), RDNA3 ops must NOT exist in _rocm_C.
 
@@ -167,16 +183,24 @@ def test_op_absent_on_non_gfx1100(op_name):
     )
 
 
-@not_gfx1100
-def test_rocm_moe_not_supported_on_non_gfx1100():
-    """rocm_moe_rdna.is_supported() must return False on non-gfx1100 hardware."""
+@not_rdna_w4a16
+@pytest.mark.parametrize("op_name", RDNA_MOE_OPS)
+def test_moe_op_absent_on_non_rdna(op_name):
+    """CDNA and unrelated architectures must not register the RDNA MoE op."""
+    if hasattr(torch.ops, "_rocm_C"):
+        assert not hasattr(torch.ops._rocm_C, op_name)
+
+
+@not_rdna_w4a16
+def test_rocm_moe_not_supported_on_non_rdna():
+    """rocm_moe_rdna.is_supported() must return False outside RDNA3/RDNA4."""
     from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe import (  # noqa: E501
         rocm_moe_rdna,
     )
 
     wq = type("WQ", (), {"num_bits": 4})()
     assert rocm_moe_rdna.is_supported(wq) is False, (
-        "rocm_moe_rdna.is_supported() returned True on non-gfx1100 — "
+        "rocm_moe_rdna.is_supported() returned True outside RDNA3/RDNA4 — "
         "dispatch guard is broken"
     )
 
@@ -243,10 +267,12 @@ class TestCMakeGuards:
                 cu_file, "if(VLLM_ROCM_HAS_RDNA_W4A16)"
             )
 
-    def test_moe_rdna3_file_inside_gfx1100_conditional(self):
-        """The RDNA3 MoE source remains gfx1100-only."""
-        for cu_file in RDNA3_GFX1100_CU_FILES:
-            self._assert_file_inside_block(cu_file, "if(VLLM_ROCM_HAS_GFX1100)")
+    def test_moe_file_inside_shared_rdna_conditional(self):
+        """The MoE source compiles only for supported RDNA generations."""
+        for cu_file in RDNA_MOE_CU_FILES:
+            self._assert_file_inside_block(
+                cu_file, "if(VLLM_ROCM_HAS_RDNA_W4A16)"
+            )
 
     def test_compile_definition_only_for_gfx1100(self):
         """VLLM_ROCM_GFX1100 compile definition must be conditional."""
@@ -282,44 +308,52 @@ class TestCMakeGuards:
                     f"Line: {line.strip()}"
                 )
 
+    def test_shared_moe_definition_only_for_rdna_w4a16(self):
+        """The shared MoE definition must stay under the RDNA W4A16 guard."""
+        cmake = self._read_cmake()
+        lines = cmake.splitlines()
+        in_rdna_block = False
+        for line in lines:
+            if "if(VLLM_ROCM_HAS_RDNA_W4A16)" in line:
+                in_rdna_block = True
+            if in_rdna_block and "endif()" in line:
+                in_rdna_block = False
+            if (
+                "VLLM_ROCM_RDNA_W4A16" in line
+                and "target_compile_definitions" in line
+            ):
+                assert in_rdna_block
+
 
 @needs_source
 class TestTorchBindingsGuards:
-    """Verify torch_bindings.cpp gates all RDNA3 ops behind #ifdef."""
+    """Verify torch_bindings.cpp uses the matching dense and MoE guards."""
 
     @staticmethod
     def _read_bindings():
         return _read_source_or_skip("csrc", "rocm", "torch_bindings.cpp")
 
-    def test_all_rdna3_ops_inside_ifdef(self):
-        """Every rdna3 op def/impl must be between #ifdef VLLM_ROCM_GFX1100
-        and #endif. If any is outside, a CDNA build would try to register
-        the op and link a symbol that doesn't exist.
-        """
+    def _assert_ops_inside_guard(self, op_names: list[str], guard: str):
         src = self._read_bindings()
         lines = src.splitlines()
-
         inside_guard = False
-        rdna3_lines_outside = []
-
         for i, line in enumerate(lines, 1):
-            if "#ifdef VLLM_ROCM_GFX1100" in line:
+            if f"#ifdef {guard}" in line:
                 inside_guard = True
             elif line.strip() == "#endif" and inside_guard:
                 inside_guard = False
-
             if (
-                "rdna3" in line.lower()
+                any(re.search(rf"\b{re.escape(op)}\b", line) for op in op_names)
                 and not line.strip().startswith("//")
                 and not inside_guard
             ):
-                rdna3_lines_outside.append((i, line.strip()))
+                pytest.fail(f"L{i}: {line.strip()} is outside #ifdef {guard}")
 
-        assert not rdna3_lines_outside, (
-            "RDNA3 op references found OUTSIDE #ifdef VLLM_ROCM_GFX1100 "
-            "in torch_bindings.cpp — these would break CDNA builds:\n"
-            + "\n".join(f"  L{n}: {s}" for n, s in rdna3_lines_outside)
-        )
+    def test_dense_ops_inside_gfx1100_ifdef(self):
+        self._assert_ops_inside_guard(RDNA3_DENSE_OPS, "VLLM_ROCM_GFX1100")
+
+    def test_moe_op_inside_shared_rdna_ifdef(self):
+        self._assert_ops_inside_guard(RDNA_MOE_OPS, "VLLM_ROCM_RDNA_W4A16")
 
     def test_no_unconditional_rdna3_includes(self):
         """No #include of RDNA3-specific headers outside the guard."""
@@ -352,7 +386,7 @@ class TestCustomOpsGuards:
         don't exist.
         """
         src = self._read_custom_ops()
-        for op in RDNA3_OPS:
+        for op in RDNA_W4A16_OPS:
             pattern = rf'register_fake\(\s*"_rocm_C::{op}"\s*\)'
             match = re.search(pattern, src)
             if match is None:
@@ -396,16 +430,43 @@ class _FakeWeightQuant:
 
 
 class TestMoEDispatchMocked:
-    """Mock on_gfx1100() to False and verify RDNA3 MoE is unreachable."""
+    """Mock both supported RDNA generations and verify MoE dispatch."""
 
     def test_is_supported_false_when_mocked_cdna(self):
-        """rocm_moe_rdna.is_supported() must return False when not on gfx1100."""
+        """The native MoE path must remain unreachable on mocked CDNA."""
         from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe import (  # noqa: E501
             rocm_moe_rdna,
         )
 
-        with patch("vllm.platforms.rocm.on_gfx1100", return_value=False):
-            assert rocm_moe_rdna.is_supported(_FakeWeightQuant(num_bits=4)) is False
+        with (
+            patch("vllm.platforms.rocm.on_gfx1100", return_value=False),
+            patch("vllm.platforms.rocm.on_gfx12x", return_value=False),
+        ):
+            assert (
+                rocm_moe_rdna.is_supported(_FakeWeightQuant(num_bits=4)) is False
+            )
+
+    def test_rdna4_dispatch_is_explicitly_opt_in(self, monkeypatch):
+        """RDNA4 native dispatch requires accepting its prefill tradeoff."""
+        from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe import (  # noqa: E501
+            rocm_moe_rdna,
+        )
+
+        if not (
+            hasattr(torch.ops, "_rocm_C")
+            and hasattr(torch.ops._rocm_C, "moe_gptq_gemm_rdna3")
+        ):
+            pytest.skip("shared RDNA MoE op is not in this build")
+        with (
+            patch("vllm.platforms.rocm.on_gfx1100", return_value=False),
+            patch("vllm.platforms.rocm.on_gfx12x", return_value=True),
+        ):
+            monkeypatch.delenv("VLLM_ROCM_USE_RDNA4_MOE", raising=False)
+            assert (
+                rocm_moe_rdna.is_supported(_FakeWeightQuant(num_bits=4)) is False
+            )
+            monkeypatch.setenv("VLLM_ROCM_USE_RDNA4_MOE", "1")
+            assert rocm_moe_rdna.is_supported(_FakeWeightQuant(num_bits=4)) is True
 
     @pytest.mark.parametrize("num_bits", [2, 3, 8, 16])
     def test_is_supported_rejects_non_w4(self, num_bits):

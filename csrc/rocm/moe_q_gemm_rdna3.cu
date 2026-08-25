@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 //
-// Fused MoE W4A16 GPTQ kernel for RDNA3 (gfx1100).
+// Fused MoE W4A16 GPTQ kernel for RDNA3/RDNA4 (gfx1100/gfx12xx).
 //
 // Combines expert routing (sorted_token_ids / expert_ids) with the RDNA3
 // W4A16 dequant+dot from q_gemm_rdna3.cu into a single kernel launch.
@@ -27,8 +27,9 @@
 
 #include "qdq_4_rdna3.cuh"
 
-#if defined(__HIPCC__) && defined(__gfx1100__)
-  #define __HIP__RDNA3__
+#if defined(__HIPCC__) && \
+    (defined(__gfx1100__) || defined(__gfx1200__) || defined(__gfx1201__))
+  #define __HIP__RDNA_W4A16__
 #endif
 
 namespace vllm {
@@ -37,7 +38,7 @@ namespace moe_gptq_rdna3 {
 #define BLOCK_KN_SIZE 256
 #define THREADS_X 256
 
-#if defined(__HIP__RDNA3__) || !defined(__HIP_DEVICE_COMPILE__)
+#if defined(__HIP__RDNA_W4A16__) || !defined(__HIP_DEVICE_COMPILE__)
 
 using gptq_rdna3::bf162_t;
 using gptq_rdna3::bf16_t;
@@ -469,7 +470,7 @@ __global__ void moe_gemm_q4_kernel_rdna3(
   }
 }
 
-#else  // non-RDNA3: empty stub for symbol parity
+#else  // non-RDNA W4A16 target: empty stub for symbol parity
 
 template <typename T, int BLOCK_SIZE_M>
 __global__ void moe_gemm_q4_kernel_rdna3(
@@ -478,7 +479,7 @@ __global__ void moe_gemm_q4_kernel_rdna3(
     const int, const int, const int, const int, const int, const int,
     const bool, const int) {}
 
-#endif  // __HIP__RDNA3__ || !__HIP_DEVICE_COMPILE__
+#endif  // __HIP__RDNA_W4A16__ || !__HIP_DEVICE_COMPILE__
 
 // ---------------------------------------------------------------------------
 // Launcher

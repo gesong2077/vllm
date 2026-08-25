@@ -272,6 +272,7 @@ class QKNormRoPEFusionPass(VllmPatternMatcherPass):
                             num_kv_heads=num_kv_heads,
                             eps=epsilon,
                             is_neox=neox,
+                            rope_flashinfer=rope_flashinfer,
                         ).register(self.patterns)
 
         self.dump_patterns(config, self.patterns)

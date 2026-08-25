@@ -3347,3 +3347,263 @@ void gfx1201GdnDualProjection(
               "gfx1201_gdn_dual_projection was not compiled for gfx12");
 #endif
 }
+
+// Laguna-S TP4 has a fixed BF16 attention projection pair during M=1 decode:
+// QKV [2048, 3072] and a per-head gate [12, 3072].  The generic path launches
+// wvSplitK twice.  This specialization preserves wvSplitK's QKV tiling and
+// reduction order, then distributes the twelve tiny gate rows over twelve
+// workgroups.  Both projections reuse the same 6 KiB LDS copy of the input.
+namespace gfx1201_laguna_qkv_gate_gemv {
+
+constexpr int kK = 3072;
+constexpr int kQkvN = 2048;
+constexpr int kGateN = 12;
+constexpr int kGrid = 64;
+constexpr int kWave = 32;
+constexpr int kWavesPerBlock = 16;
+constexpr int kQTile = 2;
+constexpr int kChunk = 8;
+constexpr int kUnroll = 2;
+
+using int4x = int __attribute__((__vector_size__(4 * sizeof(int))));
+using float4x = float __attribute__((__vector_size__(4 * sizeof(float))));
+
+#if defined(VLLM_ROCM_GFX12X)
+__global__ void __launch_bounds__(kWave * kWavesPerBlock)
+    kernel(const __hip_bfloat16* __restrict__ qkv_weight,
+           const __hip_bfloat16* __restrict__ gate_weight,
+           const __hip_bfloat16* __restrict__ hidden,
+           __hip_bfloat16* __restrict__ qkv_output,
+           __hip_bfloat16* __restrict__ gate_output) {
+  __shared__ __align__(16) __hip_bfloat16 shared_hidden[kK];
+
+  const int lane = threadIdx.x;
+  const int wave = threadIdx.y;
+  const int linear_thread = wave * kWave + lane;
+  for (int k = linear_thread * kChunk; k < kK;
+       k += kWave * kWavesPerBlock * kChunk) {
+    *reinterpret_cast<int4x*>(&shared_hidden[k]) =
+        *reinterpret_cast<const int4x*>(&hidden[k]);
+  }
+  __syncthreads();
+
+  const int qkv_row = (blockIdx.x * kWavesPerBlock + wave) * kQTile;
+  float qkv_sum[kQTile] = {};
+#pragma unroll
+  for (int k1 = 0; k1 < kK; k1 += kWave * kChunk * kUnroll) {
+#pragma unroll
+    for (int k2 = 0; k2 < kUnroll; ++k2) {
+      const int k = k1 + k2 * kWave * kChunk + lane * kChunk;
+      const float4x activation =
+          *reinterpret_cast<const float4x*>(&shared_hidden[k]);
+#pragma unroll
+      for (int y = 0; y < kQTile; ++y) {
+        const float4x weight =
+            gfx1201_gdn_dual_projection::load_nt(
+                reinterpret_cast<const float4x*>(
+                    &qkv_weight[(qkv_row + y) * kK + k]));
+#pragma unroll
+        for (int packed = 0; packed < kChunk / 2; ++packed) {
+          qkv_sum[y] += gfx1201_gdn_dual_projection::bf16_dot2(
+              activation[packed], weight[packed]);
+        }
+      }
+    }
+  }
+#pragma unroll
+  for (int y = 0; y < kQTile; ++y) {
+    qkv_sum[y] = gfx1201_gdn_dual_projection::reduce_wave32(qkv_sum[y]);
+    if (lane == kWave - 1) {
+      qkv_output[qkv_row + y] = __float2bfloat16(qkv_sum[y]);
+    }
+  }
+
+  // One additional wave on each of the first twelve workgroups computes one
+  // gate row.  Spreading the tail avoids serializing all twelve rows behind a
+  // single workgroup while still eliminating the second graph node.
+  if (wave != 0 || blockIdx.x >= kGateN) return;
+  const int gate_row = blockIdx.x;
+  float gate_sum = 0.0f;
+#pragma unroll
+  for (int k1 = 0; k1 < kK; k1 += kWave * kChunk * kUnroll) {
+#pragma unroll
+    for (int k2 = 0; k2 < kUnroll; ++k2) {
+      const int k = k1 + k2 * kWave * kChunk + lane * kChunk;
+      const float4x activation =
+          *reinterpret_cast<const float4x*>(&shared_hidden[k]);
+      const float4x weight = gfx1201_gdn_dual_projection::load_nt(
+          reinterpret_cast<const float4x*>(&gate_weight[gate_row * kK + k]));
+#pragma unroll
+      for (int packed = 0; packed < kChunk / 2; ++packed) {
+        gate_sum += gfx1201_gdn_dual_projection::bf16_dot2(
+            activation[packed], weight[packed]);
+      }
+    }
+  }
+  gate_sum = gfx1201_gdn_dual_projection::reduce_wave32(gate_sum);
+  if (lane == kWave - 1) {
+    gate_output[gate_row] = __float2bfloat16(gate_sum);
+  }
+}
+#endif
+
+}  // namespace gfx1201_laguna_qkv_gate_gemv
+
+void gfx1201LagunaQkvGateGemv(const at::Tensor& qkv_weight,
+                              const at::Tensor& gate_weight,
+                              const at::Tensor& hidden,
+                              at::Tensor& qkv_output,
+                              at::Tensor& gate_output) {
+  namespace fused = gfx1201_laguna_qkv_gate_gemv;
+  const at::cuda::OptionalCUDAGuard device_guard(device_of(qkv_weight));
+  const auto* properties = at::cuda::getCurrentDeviceProperties();
+  TORCH_CHECK(std::string(properties->gcnArchName).find("gfx1201") == 0,
+              "gfx1201_laguna_qkv_gate_gemv requires gfx1201");
+
+  gfx1201_gdn_dual_projection::check_tensor(
+      qkv_weight, at::kBFloat16, {fused::kQkvN, fused::kK}, "qkv_weight");
+  gfx1201_gdn_dual_projection::check_tensor(
+      gate_weight, at::kBFloat16, {fused::kGateN, fused::kK}, "gate_weight");
+  gfx1201_gdn_dual_projection::check_tensor(
+      hidden, at::kBFloat16, {1, fused::kK}, "hidden");
+  gfx1201_gdn_dual_projection::check_tensor(
+      qkv_output, at::kBFloat16, {1, fused::kQkvN}, "qkv_output");
+  gfx1201_gdn_dual_projection::check_tensor(
+      gate_output, at::kBFloat16, {1, fused::kGateN}, "gate_output");
+  const auto device = qkv_weight.device();
+  TORCH_CHECK(gate_weight.device() == device && hidden.device() == device &&
+                  qkv_output.device() == device && gate_output.device() == device,
+              "gfx1201_laguna_qkv_gate_gemv tensors must share one device");
+
+#if defined(VLLM_ROCM_GFX12X)
+  const auto stream = at::cuda::getCurrentCUDAStream();
+  fused::kernel<<<dim3(fused::kGrid),
+                  dim3(fused::kWave, fused::kWavesPerBlock), 0, stream>>>(
+      reinterpret_cast<const __hip_bfloat16*>(qkv_weight.data_ptr()),
+      reinterpret_cast<const __hip_bfloat16*>(gate_weight.data_ptr()),
+      reinterpret_cast<const __hip_bfloat16*>(hidden.data_ptr()),
+      reinterpret_cast<__hip_bfloat16*>(qkv_output.data_ptr()),
+      reinterpret_cast<__hip_bfloat16*>(gate_output.data_ptr()));
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+#else
+  TORCH_CHECK(false,
+              "gfx1201_laguna_qkv_gate_gemv was not compiled for gfx12");
+#endif
+}
+
+// Laguna-S uses one BF16 shared expert in every sparse layer.  Under TP4 its
+// two input projections both have the exact decode shape [256, 3072] x
+// [1, 3072].  The generic path launches wvSplitK twice and then a third
+// pointwise SiLU/multiply kernel.  This gfx1201 specialization reads the
+// activation into LDS once and produces the gated activation in one launch.
+namespace gfx1201_bf16_silu_mul_gemv {
+
+constexpr int kK = 3072;
+constexpr int kN = 256;
+constexpr int kWave = 32;
+constexpr int kWavesPerBlock = 4;
+constexpr int kChunk = 8;
+constexpr int kUnroll = 4;
+constexpr int kGrid = kN / kWavesPerBlock;
+
+#if defined(VLLM_ROCM_GFX12X)
+__global__ void __launch_bounds__(kWave * kWavesPerBlock)
+    kernel(const __hip_bfloat16* __restrict__ gate_weight,
+           const __hip_bfloat16* __restrict__ up_weight,
+           const __hip_bfloat16* __restrict__ hidden,
+           __hip_bfloat16* __restrict__ output) {
+  __shared__ __align__(16) __hip_bfloat16 shared_hidden[kK];
+
+  const int lane = threadIdx.x;
+  const int wave = threadIdx.y;
+  const int linear_thread = wave * kWave + lane;
+  using int4x = int __attribute__((__vector_size__(4 * sizeof(int))));
+  using float4x = float __attribute__((__vector_size__(4 * sizeof(float))));
+
+  for (int k = linear_thread * kChunk; k < kK;
+       k += kWave * kWavesPerBlock * kChunk) {
+    *reinterpret_cast<int4x*>(&shared_hidden[k]) =
+        *reinterpret_cast<const int4x*>(&hidden[k]);
+  }
+  __syncthreads();
+
+  const int row = blockIdx.x * kWavesPerBlock + wave;
+  float gate_sum = 0.0f;
+  float up_sum = 0.0f;
+
+#pragma unroll
+  for (int k1 = 0; k1 < kK; k1 += kWave * kChunk * kUnroll) {
+#pragma unroll
+    for (int k2 = 0; k2 < kUnroll; ++k2) {
+      const int k = k1 + k2 * kWave * kChunk + lane * kChunk;
+      const float4x activation =
+          *reinterpret_cast<const float4x*>(&shared_hidden[k]);
+      const float4x gate =
+          __builtin_nontemporal_load(reinterpret_cast<const float4x*>(
+              &gate_weight[row * kK + k]));
+      const float4x up =
+          __builtin_nontemporal_load(reinterpret_cast<const float4x*>(
+              &up_weight[row * kK + k]));
+#pragma unroll
+      for (int packed = 0; packed < kChunk / 2; ++packed) {
+        gate_sum += gfx1201_gdn_dual_projection::bf16_dot2(
+            activation[packed], gate[packed]);
+        up_sum += gfx1201_gdn_dual_projection::bf16_dot2(
+            activation[packed], up[packed]);
+      }
+    }
+  }
+
+  gate_sum = gfx1201_gdn_dual_projection::reduce_wave32(gate_sum);
+  up_sum = gfx1201_gdn_dual_projection::reduce_wave32(up_sum);
+  if (lane == kWave - 1) {
+    // Match the ordinary BF16 path's projection boundary before applying
+    // SiLU, rather than accidentally turning this into an FP32 MLP.
+    const float gate_bf16 =
+        __bfloat162float(__float2bfloat16(gate_sum));
+    const float up_bf16 = __bfloat162float(__float2bfloat16(up_sum));
+    const float silu = gate_bf16 / (1.0f + __expf(-gate_bf16));
+    output[row] = __float2bfloat16(silu * up_bf16);
+  }
+}
+#endif
+
+}  // namespace gfx1201_bf16_silu_mul_gemv
+
+torch::Tensor gfx1201Bf16SiluMulGemv(const at::Tensor& gate_weight,
+                                     const at::Tensor& up_weight,
+                                     const at::Tensor& hidden) {
+  namespace fused = gfx1201_bf16_silu_mul_gemv;
+  const at::cuda::OptionalCUDAGuard device_guard(device_of(gate_weight));
+  const auto* properties = at::cuda::getCurrentDeviceProperties();
+  TORCH_CHECK(std::string(properties->gcnArchName).find("gfx1201") == 0,
+              "gfx1201_bf16_silu_mul_gemv requires gfx1201");
+
+  gfx1201_gdn_dual_projection::check_tensor(
+      gate_weight, at::kBFloat16, {fused::kN, fused::kK}, "gate_weight");
+  gfx1201_gdn_dual_projection::check_tensor(
+      up_weight, at::kBFloat16, {fused::kN, fused::kK}, "up_weight");
+  gfx1201_gdn_dual_projection::check_tensor(
+      hidden, at::kBFloat16, {1, fused::kK}, "hidden");
+  TORCH_CHECK(gate_weight.device() == up_weight.device() &&
+                  gate_weight.device() == hidden.device(),
+              "gfx1201_bf16_silu_mul_gemv tensors must share one device");
+
+  auto output = torch::empty(
+      {1, fused::kN},
+      torch::TensorOptions().dtype(hidden.dtype()).device(hidden.device()));
+#if defined(VLLM_ROCM_GFX12X)
+  const auto stream = at::cuda::getCurrentCUDAStream();
+  fused::kernel<<<dim3(fused::kGrid),
+                  dim3(fused::kWave, fused::kWavesPerBlock), 0, stream>>>(
+      reinterpret_cast<const __hip_bfloat16*>(gate_weight.data_ptr()),
+      reinterpret_cast<const __hip_bfloat16*>(up_weight.data_ptr()),
+      reinterpret_cast<const __hip_bfloat16*>(hidden.data_ptr()),
+      reinterpret_cast<__hip_bfloat16*>(output.data_ptr()));
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  return output;
+#else
+  TORCH_CHECK(false,
+              "gfx1201_bf16_silu_mul_gemv was not compiled for gfx12");
+#endif
+}

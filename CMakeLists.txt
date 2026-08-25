@@ -1386,7 +1386,7 @@ if(VLLM_GPU_LANG STREQUAL "HIP")
       "csrc/rocm/q_gemm_rdna3.cu"
       "csrc/rocm/q_gemm_rdna3_wmma.cu")
   endif()
-  if(VLLM_ROCM_HAS_GFX1100)
+  if(VLLM_ROCM_HAS_RDNA_W4A16)
     list(APPEND VLLM_ROCM_EXT_SRC
       "csrc/rocm/moe_q_gemm_rdna3.cu")
   endif()
@@ -1406,6 +1406,9 @@ if(VLLM_GPU_LANG STREQUAL "HIP")
   endif()
   if(VLLM_ROCM_HAS_GFX12X)
     target_compile_definitions(_rocm_C PRIVATE VLLM_ROCM_GFX12X)
+  endif()
+  if(VLLM_ROCM_HAS_RDNA_W4A16)
+    target_compile_definitions(_rocm_C PRIVATE VLLM_ROCM_RDNA_W4A16)
   endif()
 endif()
 

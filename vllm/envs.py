@@ -141,6 +141,7 @@ if TYPE_CHECKING:
     VLLM_ROCM_USE_AITER_FP8BMM: bool = True
     VLLM_ROCM_USE_AITER_FP4BMM: bool = True
     VLLM_ROCM_USE_AITER_UNIFIED_ATTENTION: bool = False
+    VLLM_ROCM_USE_RDNA4_MOE: bool = False
     VLLM_ROCM_USE_AITER_GATED_RMS_QUANT: bool = True
     VLLM_ROCM_GFX1201_GDN_STRIDED_Z: bool = False
     VLLM_ROCM_GFX1201_AITER_AR_RMS_WEIGHT_BIAS_1: bool = False
@@ -1302,6 +1303,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
         os.getenv("VLLM_ROCM_USE_AITER_GATED_RMS_QUANT", "True").lower()
         in ("true", "1")
     ),
+    # Use the native RDNA W4A16 MoE layout and HIP kernel on gfx12.  This is
+    # opt-in because it favors decode and small batches while large-prefill
+    # scheduling still trails the generic Triton layout.
+    "VLLM_ROCM_USE_RDNA4_MOE": lambda: (
+        os.getenv("VLLM_ROCM_USE_RDNA4_MOE", "False").lower() in ("true", "1")
+    ),
     # Let the Qwen3.6 TP2 gated-RMSNorm quant kernel consume the original
     # [tokens, 24, 128] QKVZ projection view on gfx1201. This removes a z
     # clone, but remains opt-in until same-seed end-to-end validation passes.
@@ -1369,7 +1376,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
         ).lower()
         in ("true", "1")
     ),
-    # Narrow, graph-only AITER plain all-reduce prototype for R9700 TP2.
+    # Narrow, graph-only AITER plain all-reduce prototype for R9700 TP2/TP4.
     # This does not enable generic gfx12 CustomAllreduce; the communicator
     # applies the independently measured M/hidden-size table and otherwise
     # falls through to PyNCCL.

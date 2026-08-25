@@ -2725,7 +2725,7 @@ class rocm_aiter_ops:
 
     @classmethod
     def is_gfx1201_plain_all_reduce_enabled(cls) -> bool:
-        """Whether the narrow R9700 TP2 graph-only plain AR may initialize.
+        """Whether the narrow R9700 TP2/TP4 graph-only plain AR may initialize.
 
         This deliberately bypasses ``if_aiter_supported`` because that gate
         represents complete AITER support and excludes consumer RDNA GPUs.

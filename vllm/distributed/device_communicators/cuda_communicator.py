@@ -28,10 +28,9 @@ logger = init_logger(__name__)
 
 
 _GFX1201_AITER_GRAPH_PLAIN_AR_HIDDEN_BY_M = {
-    # Keep this as an exact allow-list, not a min/max envelope.  Only these
-    # Qwen TP2 shapes were compared against PyNCCL on R9700; intermediate
-    # hidden sizes may have a different crossover and must fall back until
-    # they are measured independently.
+    # Keep this as an exact allow-list, not a min/max envelope.  These Qwen
+    # TP2 shapes were compared against PyNCCL on R9700; intermediate hidden
+    # sizes may have a different crossover and must fall back until measured.
     1: frozenset({3072, 5120, 7168, 8192, 17408}),
     4: frozenset({3072, 5120, 7168, 8192}),
     8: frozenset({3072, 5120}),
@@ -357,9 +356,16 @@ class CudaCommunicator(DeviceCommunicatorBase):
     def _should_use_gfx1201_aiter_plain_allreduce(self, input_) -> bool:
         if (
             not self.use_gfx1201_aiter_plain_allreduce
-            or self.world_size != 2
+            or self.world_size not in (2, 4)
             or not _gfx1201_aiter_graph_plain_ar_shape_supported(input_)
         ):
+            return False
+        # TP4 is deliberately narrower than the TP2 table.  Laguna-S TP4's
+        # graph-captured [1,3072] BF16 all-reduce was stress-tested with
+        # changing inputs across 50 replays and is 3.4x faster than PyNCCL on
+        # four PCIe-connected R9700s.  Do not extrapolate that result to other
+        # token counts or hidden sizes.
+        if self.world_size == 4 and tuple(input_.shape) != (1, 3072):
             return False
         try:
             return torch.cuda.is_current_stream_capturing()

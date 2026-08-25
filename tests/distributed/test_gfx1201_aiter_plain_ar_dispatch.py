@@ -110,7 +110,10 @@ def _make_communicator(*, enabled: bool = True, world_size: int = 2):
         (False, (1, 5120), True, 2, "pynccl"),
         (True, (8, 7168), True, 2, "pynccl"),
         (True, (1, 5120), False, 2, "pynccl"),
+        (True, (1, 3072), True, 4, "aiter"),
         (True, (1, 5120), True, 4, "pynccl"),
+        (True, (4, 3072), True, 4, "pynccl"),
+        (True, (1, 3072), True, 8, "pynccl"),
     ],
 )
 def test_gfx1201_plain_ar_dispatch_is_graph_and_shape_gated(

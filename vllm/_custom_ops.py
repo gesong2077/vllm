@@ -2183,6 +2183,28 @@ def wvSplitK(
     return torch.ops._rocm_C.wvSplitK(a, b, bias, cu_count)
 
 
+def gfx1201_bf16_silu_mul_gemv(
+    gate_weight: torch.Tensor,
+    up_weight: torch.Tensor,
+    hidden: torch.Tensor,
+) -> torch.Tensor:
+    return torch.ops._rocm_C.gfx1201_bf16_silu_mul_gemv(
+        gate_weight, up_weight, hidden
+    )
+
+
+def gfx1201_laguna_qkv_gate_gemv(
+    qkv_weight: torch.Tensor,
+    gate_weight: torch.Tensor,
+    hidden: torch.Tensor,
+    qkv_output: torch.Tensor,
+    gate_output: torch.Tensor,
+) -> None:
+    torch.ops._rocm_C.gfx1201_laguna_qkv_gate_gemv(
+        qkv_weight, gate_weight, hidden, qkv_output, gate_output
+    )
+
+
 def wvSplitK_int4_g(
     weight: torch.Tensor,
     activation: torch.Tensor,

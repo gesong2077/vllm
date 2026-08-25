@@ -304,13 +304,14 @@ def test_mla_backend_selection(
             assert backend_path == expected_backend_path
 
 
-def test_aiter_fa_requires_mi3xx(mock_vllm_config):
-    """Test that ROCM_AITER_FA requires mi3xx architecture."""
+def test_aiter_fa_rejects_unsupported_arch(mock_vllm_config):
+    """Test that ROCM_AITER_FA rejects non-MI3xx/non-gfx1201 devices."""
     from vllm.platforms.rocm import RocmPlatform
 
     # Mock on_mi3xx to return False (used by supports_compute_capability)
     with (
         patch("vllm.platforms.rocm.on_mi3xx", return_value=False),
+        patch("vllm.platforms.rocm.on_gfx1201", return_value=False),
         pytest.raises(
             ValueError,
             match="compute capability not supported",
@@ -330,6 +331,34 @@ def test_aiter_fa_requires_mi3xx(mock_vllm_config):
             selected_backend=AttentionBackendEnum.ROCM_AITER_FA,
             attn_selector_config=attn_selector_config,
         )
+
+
+def test_aiter_fa_supports_safe_gfx1201_path(mock_vllm_config, monkeypatch):
+    """Test the explicitly Triton-only AITER FA path on gfx1201."""
+    from vllm.platforms.rocm import RocmPlatform
+
+    monkeypatch.setenv("ENABLE_CK", "0")
+    monkeypatch.setenv("FLASH_ATTENTION_TRITON_AMD_ENABLE", "TRUE")
+    with (
+        patch("vllm.platforms.rocm.on_mi3xx", return_value=False),
+        patch("vllm.platforms.rocm.on_gfx1201", return_value=True),
+    ):
+        attn_selector_config = AttentionSelectorConfig(
+            head_size=128,
+            dtype=torch.float16,
+            kv_cache_dtype="auto",
+            block_size=16,
+            use_mla=False,
+            has_sink=False,
+            use_sparse=False,
+        )
+
+        backend_path = RocmPlatform.get_attn_backend_cls(
+            selected_backend=AttentionBackendEnum.ROCM_AITER_FA,
+            attn_selector_config=attn_selector_config,
+        )
+
+    assert backend_path == AttentionBackendEnum.ROCM_AITER_FA.get_path()
 
 
 def test_sparse_not_supported(mock_vllm_config):

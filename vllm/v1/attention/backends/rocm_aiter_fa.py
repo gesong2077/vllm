@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Attention layer with AiterFlashAttention."""
 
+import os
 from dataclasses import dataclass
 from typing import ClassVar
 
@@ -776,12 +777,24 @@ class AiterFlashAttentionBackend(AttentionBackend):
 
     @classmethod
     def supports_compute_capability(cls, capability: DeviceCapability) -> bool:
-        from vllm.platforms.rocm import on_mi3xx
+        from vllm.platforms.rocm import on_gfx1201, on_mi3xx
 
         # DeviceCapability is currently created using torch.cuda.get_device_capability()
         # which is known to be buggy on rocm systems. on_mi3xx uses amd-smi which is
         # more reliable.
-        return on_mi3xx()
+        if on_mi3xx():
+            return True
+
+        # The CK/ASM kernels used by the normal AITER path are not generally
+        # safe on RDNA.  gfx1201 is supported only through AITER's Triton MHA
+        # and unified-attention kernels, both of which have explicit RDNA4
+        # schedules.  Keep this opt-in narrow so selecting ROCM_AITER_FA never
+        # exposes unrelated CDNA-only kernels on consumer GPUs.
+        return (
+            on_gfx1201()
+            and os.environ.get("ENABLE_CK") == "0"
+            and os.environ.get("FLASH_ATTENTION_TRITON_AMD_ENABLE") == "TRUE"
+        )
 
     @classmethod
     def supports_non_causal(cls) -> bool:
@@ -803,6 +816,16 @@ class AiterFlashAttentionImpl(AttentionImpl):
         kv_sharing_target_layer_name: int | None = None,
         sinks: torch.Tensor | None = None,
     ) -> None:
+        from vllm.platforms.rocm import on_gfx1201
+
+        if on_gfx1201():
+            # AITER's default Triton MHA does not support the (left, 0)
+            # sliding-window convention used by vLLM.  The DAO implementation
+            # supports both GQA and this window shape on RDNA4.
+            from aiter.ops.triton.attention.mha import mha_set_impl
+
+            mha_set_impl("dao_ai")
+
         self.num_heads = num_heads
         self.head_size = head_size
         self.scale = float(scale)
@@ -1243,7 +1266,11 @@ class AiterFlashAttentionImpl(AttentionImpl):
                 # fall back to the unified_attention triton kernel which
                 # handles both correctly.
                 _MIN_HEAD_SIZE_FOR_LL4MI = 64
-                use_unified_attention = self.head_size < _MIN_HEAD_SIZE_FOR_LL4MI
+                from vllm.platforms.rocm import on_gfx1201
+
+                use_unified_attention = (
+                    self.head_size < _MIN_HEAD_SIZE_FOR_LL4MI or on_gfx1201()
+                )
 
                 if use_unified_attention:
                     assert not rocm_aiter_ops.is_shuffle_kv_cache_enabled(), (

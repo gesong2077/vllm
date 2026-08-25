@@ -907,7 +907,7 @@ class RocmPlatform(Platform):
         # CustomAllreduce's graph direct peer-read path is not cache coherent
         # on gfx12 and can silently corrupt model output. The only gfx12
         # exception is an explicit opt-in to the separately gated gfx1201
-        # AITER TP2 graph path; CudaCommunicator still refuses to construct the
+        # AITER TP2/TP4 graph path; CudaCommunicator still refuses to construct the
         # generic gfx12 CustomAllreduce implementation in that mode.
         instinct_supported = any(gfx in _GCN_ARCH for gfx in ["gfx94", "gfx95"])
         gfx1201_aiter_graph_ar = (

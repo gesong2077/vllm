@@ -26,6 +26,24 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, rocm_ops) {
       "Tensor");
   rocm_ops.impl("wvSplitK", torch::kCUDA, &wvSplitK);
 
+  // Exact gfx1201 decode kernel for the BF16 Laguna shared expert.  It
+  // computes silu(hidden @ gate.T) * (hidden @ up.T) in one launch and keeps
+  // the activation row in LDS across both projections.
+  rocm_ops.def(
+      "gfx1201_bf16_silu_mul_gemv(Tensor gate_weight, Tensor up_weight, "
+      "Tensor hidden) -> Tensor");
+  rocm_ops.impl("gfx1201_bf16_silu_mul_gemv", torch::kCUDA,
+                &gfx1201Bf16SiluMulGemv);
+
+  // Exact Laguna-S TP4 decode fusion.  The per-head attention gate has only
+  // 12 local rows, so fold it into the 2048-row QKV launch and reuse the
+  // normalized hidden state already resident in LDS.
+  rocm_ops.def(
+      "gfx1201_laguna_qkv_gate_gemv(Tensor qkv_weight, Tensor gate_weight, "
+      "Tensor hidden, Tensor! qkv_output, Tensor! gate_output) -> ()");
+  rocm_ops.impl("gfx1201_laguna_qkv_gate_gemv", torch::kCUDA,
+                &gfx1201LagunaQkvGateGemv);
+
   // W4A16 grouped skinny GEMM: packed int4 weights, per-group scales,
   // optional zero points for asymmetric quantization
   rocm_ops.def(
@@ -92,6 +110,11 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, rocm_ops) {
       "Tensor b_scales, Tensor b_g_idx, bool use_v2_format) -> Tensor");
   rocm_ops.impl("gptq_gemm_rdna3_wmma", torch::kCUDA, &gptq_gemm_rdna3_wmma);
 
+#endif
+
+#ifdef VLLM_ROCM_RDNA_W4A16
+  // Fused routed W4A16 kernel shared by RDNA3 and RDNA4. Keep the existing
+  // operator name for ABI compatibility with the RDNA3 implementation.
   rocm_ops.def(
       "moe_gptq_gemm_rdna3(Tensor a, Tensor! c, Tensor b_q_weight, "
       "Tensor b_scales, Tensor b_qzeros, Tensor topk_weights, "

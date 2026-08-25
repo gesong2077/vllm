@@ -8,7 +8,7 @@ import torch
 import vllm._custom_ops as ops
 from tests.kernels.quant_utils import ref_dynamic_per_tensor_fp8_quant
 from vllm.platforms import current_platform
-from vllm.platforms.rocm import on_gfx950
+from vllm.platforms.rocm import on_gfx1201, on_gfx950
 from vllm.utils.platform_utils import num_compute_units
 
 DTYPES = [torch.bfloat16, torch.float16]
@@ -229,6 +229,65 @@ def test_rocm_wvsplitk_kernel(
     # Accumulation error in fp16 GEMM scales with sqrt(K)
     atol = torch.finfo(dtype).eps * math.sqrt(k)
     torch.testing.assert_close(out, ref_out, atol=atol, rtol=1e-2)
+
+
+@pytest.mark.skipif(not on_gfx1201(), reason="only meant for gfx1201")
+@torch.inference_mode()
+def test_gfx1201_bf16_silu_mul_gemv_matches_separate_shared_expert():
+    """Validate the exact Laguna-S TP4/M=1 shared-expert specialization."""
+    torch.manual_seed(123)
+    hidden = torch.randn(1, 3072, dtype=torch.bfloat16, device="cuda")
+    gate_weight = (
+        torch.randn(256, 3072, dtype=torch.bfloat16, device="cuda") / 50
+    )
+    up_weight = (
+        torch.randn(256, 3072, dtype=torch.bfloat16, device="cuda") / 50
+    )
+
+    gate = ops.wvSplitK(gate_weight, hidden, num_compute_units())
+    up = ops.wvSplitK(up_weight, hidden, num_compute_units())
+    reference = torch.nn.functional.silu(gate) * up
+    output = ops.gfx1201_bf16_silu_mul_gemv(
+        gate_weight, up_weight, hidden
+    )
+
+    rel_l2 = (output.float() - reference.float()).norm() / reference.float().norm()
+    assert rel_l2.item() < 0.005
+    assert torch.nn.functional.cosine_similarity(
+        output.float(), reference.float()
+    ).item() > 0.9999
+
+
+@pytest.mark.skipif(not on_gfx1201(), reason="only meant for gfx1201")
+@torch.inference_mode()
+def test_gfx1201_laguna_qkv_gate_gemv_matches_separate_projections():
+    """Validate Laguna-S's exact TP4/M=1 attention projection fusion."""
+    torch.manual_seed(321)
+    hidden = torch.randn(1, 3072, dtype=torch.bfloat16, device="cuda")
+    qkv_weight = (
+        torch.randn(2048, 3072, dtype=torch.bfloat16, device="cuda") / 50
+    )
+    gate_weight = (
+        torch.randn(12, 3072, dtype=torch.bfloat16, device="cuda") / 50
+    )
+
+    qkv_reference = ops.wvSplitK(qkv_weight, hidden, num_compute_units())
+    gate_reference = ops.wvSplitK(gate_weight, hidden, num_compute_units())
+    qkv_output = torch.empty_like(qkv_reference)
+    gate_output = torch.empty_like(gate_reference)
+    ops.gfx1201_laguna_qkv_gate_gemv(
+        qkv_weight, gate_weight, hidden, qkv_output, gate_output
+    )
+
+    for output, reference in (
+        (qkv_output, qkv_reference),
+        (gate_output, gate_reference),
+    ):
+        rel_l2 = (output.float() - reference.float()).norm() / reference.float().norm()
+        assert rel_l2.item() < 0.005
+        assert torch.nn.functional.cosine_similarity(
+            output.float(), reference.float()
+        ).item() > 0.9999
 
 
 @pytest.mark.parametrize("xnorm", [False, True])

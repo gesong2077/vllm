@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""CompressedTensors MoE W4A16 using the fused RDNA3 (gfx1100) HIP kernel.
+"""CompressedTensors MoE W4A16 using the fused RDNA HIP kernel.
 
 Uses ``moe_gptq_gemm_rdna3`` — a single HIP kernel launch per GEMM that
 handles expert routing + W4A16 dequant + dot product with atomic output.
@@ -55,9 +55,9 @@ def _synthesize_qzeros(
 
 
 class CompressedTensorsWNA16RDNA3MoEMethod(CompressedTensorsWNA16MoEMethod):
-    """W4A16 MoE using the fused RDNA3 HIP kernel (moe_gptq_gemm_rdna3).
+    """W4A16 MoE using the fused RDNA3/RDNA4 HIP kernel.
 
-    Weights are in RDNA3 format (shuffled int32 [E, K/8, N]),
+    Weights are in the shared RDNA format (shuffled int32 [E, K/8, N]),
     NOT Triton format (transposed uint8). apply() dispatches through
     the fused HIP kernel directly.
     """
@@ -104,13 +104,13 @@ class CompressedTensorsWNA16RDNA3MoEMethod(CompressedTensorsWNA16MoEMethod):
             requires_grad=False,
         )
 
-        # Pre-allocate reusable buffers for decode (sizes based on top_k=8)
+        # Pre-allocate reusable buffers for decode using the model's real top-k.
         N_gate_up = w13_N
         hidden_size = w2_N
         intermediate = N_gate_up // 2  # gated activation
         # Max tokens we expect in decode; prefill will re-allocate if needed
         max_decode_tokens = 16
-        top_k = 8  # conservative default
+        top_k = layer.top_k
         buf_size = max_decode_tokens * top_k
         layer.rdna3_w1_buf = torch.zeros(
             buf_size, N_gate_up, dtype=act_dtype, device=device
@@ -122,6 +122,17 @@ class CompressedTensorsWNA16RDNA3MoEMethod(CompressedTensorsWNA16MoEMethod):
             max_decode_tokens, hidden_size, dtype=act_dtype, device=device
         )
         layer.rdna3_empty_tw = torch.empty(0, device=device)
+        # A one-token decode step with BLOCK_SIZE_M=1 needs no expert
+        # grouping or padding: every one of the top-k routes is already a
+        # complete token block.  Keep the two constant routing tensors alive
+        # on the layer so CUDA/HIP graph replay also sees stable addresses.
+        # ``topk_ids`` itself supplies the per-block expert ids at runtime.
+        layer.rdna3_decode_sorted_token_ids = torch.arange(
+            top_k, dtype=torch.int32, device=device
+        )
+        layer.rdna3_decode_num_tokens = torch.full(
+            (1,), top_k, dtype=torch.int32, device=device
+        )
 
     def apply(
         self,
@@ -159,10 +170,10 @@ def _rdna3_fused_moe(
     global_num_experts: int,
     expert_map: torch.Tensor | None,
 ) -> torch.Tensor:
-    """Fused MoE forward using the RDNA3 W4A16 HIP kernel.
+    """Fused MoE forward using the RDNA3/RDNA4 W4A16 HIP kernel.
 
     Optimizations vs naive dispatch:
-      - BLOCK_SIZE_M=1 for decode (no padding waste, bf16 fast path)
+      - Architecture-specific token tiles for decode and prefill
       - Pre-allocated buffers (no torch.zeros per call)
       - Inline token sorting for small M (skip moe_align_block_size)
       - moe_sum fused into output accumulation
@@ -180,16 +191,34 @@ def _rdna3_fused_moe(
     if global_num_experts <= 0:
         global_num_experts = layer.w13_weight_packed.shape[0]
 
-    # BLOCK_SIZE_M=1 for decode (small M), 4 for prefill
-    block_size_m = 1 if num_tokens <= 4 else 4
+    from vllm.platforms.rocm import on_gfx12x
+
+    if on_gfx12x():
+        # gfx1201 measurements favor no token padding through M=16, then the
+        # largest kernel-supported tile.
+        block_size_m = 1 if num_tokens <= 16 else 8
+    else:
+        # Preserve the established gfx1100 heuristic.
+        block_size_m = 1 if num_tokens <= 4 else 4
 
     # --- Token routing ---
-    sorted_token_ids, expert_ids, num_tokens_post_padded = moe_align_block_size(
-        topk_ids,
-        block_size_m,
-        global_num_experts,
-        expert_map,
-    )
+    # For the overwhelmingly common decode shape M=1, BLOCK_SIZE_M=1 means
+    # the route list is already a valid list of blocks.  Bypass
+    # moe_align_block_size, which otherwise launches a histogram/sort and a
+    # padding kernel in every quantized MoE layer.  Expert-parallel layouts
+    # still require expert_map remapping and therefore retain the generic
+    # alignment path.
+    if num_tokens == 1 and block_size_m == 1 and expert_map is None:
+        sorted_token_ids = layer.rdna3_decode_sorted_token_ids
+        expert_ids = topk_ids.view(-1)
+        num_tokens_post_padded = layer.rdna3_decode_num_tokens
+    else:
+        sorted_token_ids, expert_ids, num_tokens_post_padded = moe_align_block_size(
+            topk_ids,
+            block_size_m,
+            global_num_experts,
+            expert_map,
+        )
 
     # --- Reuse pre-allocated buffers when possible ---
     if total_tokens <= layer.rdna3_w1_buf.shape[0]:
@@ -230,19 +259,22 @@ def _rdna3_fused_moe(
         apply_router_weight_on_input,
     )
 
-    # --- Activation (silu_and_mul etc.) ---
     apply_moe_activation(activation, act_out, w1_out)
 
     # --- w2 GEMM: [M*top_k, intermediate] -> [M, hidden] (fused reduce) ---
     # output_topk=top_k: kernel writes to out[token_id / top_k] directly,
     # fusing moe_sum into the atomic accumulation — saves one kernel launch
     # and the w2_out intermediate buffer.
-    out = torch.zeros(
-        num_tokens,
-        hidden_size,
-        dtype=dtype,
-        device=device,
-    )
+    if num_tokens <= layer.rdna3_out_buf.shape[0]:
+        out = layer.rdna3_out_buf[:num_tokens]
+        out.zero_()
+    else:
+        out = torch.zeros(
+            num_tokens,
+            hidden_size,
+            dtype=dtype,
+            device=device,
+        )
     ops.moe_gptq_gemm_rdna3(
         act_out,
         out,
